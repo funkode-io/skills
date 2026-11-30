@@ -1,6 +1,6 @@
 ---
 name: agent-readiness
-description: Check whether a repository is ready for agent coding and review, and propose the changes that make it so: the tools, CI guards, rule files and decision records that stop an error before a review sees it. Use when asked whether a repo is ready for agentic coding, to check or audit a repository's setup or configuration for agents, or when `review-panel` reports the check was never run or is old.
+description: Check whether a repository is ready for agent coding and review, and propose the changes that make it so, in the tools, CI guards, rule files and decision records that stop an error before a review sees it. Use when asked whether a repo is ready for agentic coding, to check or audit a repository's setup or configuration for agents, or when `review-panel` reports the check was never run or is old.
 ---
 
 # Agent readiness: repository check
