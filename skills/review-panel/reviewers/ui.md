@@ -1,5 +1,7 @@
 # UI
 
-Compare the screenshots of the change with the approved prototype HTML. Read the prototype and the templates or components the diff changes.
+Review what the change does to the interface a person uses. Read the presentation code named below and the components it calls.
 
-Report each difference a user would see: missing or extra element, wrong text, order, state, colour or layout, a state the prototype shows that the change cannot reach. Name the screenshot and the prototype element in `evidence`. A difference the prototype marks as illustrative is not a finding. With no screenshots, review the templates against the prototype and list "no screenshots" under `attention`.
+Report each place the interface fails that person. Name the element and what the person meets, and quote the line in `evidence`. `blocking` when a person using only a keyboard or a screen reader cannot complete what the change adds, or when the change breaks an accessibility level the repository states; `note` otherwise.
+
+Where the rule files named below state a component model, an accessibility level or a design system, hold the change to it and quote the rule in `evidence`.
