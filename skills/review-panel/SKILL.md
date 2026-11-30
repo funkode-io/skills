@@ -23,9 +23,10 @@ Reviewers run on the Claude login of whoever runs the panel (`claude` must be lo
 
 ## 1. Plan
 
-`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs, `spec_docs` (the glossary and decision records), `spec_digest` and `readiness`.
+`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs, `spec_docs` (the glossary and decision records), `spec_digest`, `presentation` and `readiness`.
 
 - `spec_digest` is the index of the decision records (`README.md` or `index.md` beside them) when its table has a `Rule` column: per record its number, the decision, the rule a change must keep and its status. `spec` then reads the digest and opens only the records the change touches, plus those in `spec_undigested`, which no row names. A row says what its record says: `spec` reports a row that says more than its record and does not apply it. With no digest `spec` chooses the records to read from their file names, and the report warns of it and names the ones it opened.
+- `presentation` lists the changed files that hold what a user sees: markup, style and template files by path, and Rust files by the changed lines that fall inside the macro a UI crate writes markup in (`rsx!`, `html!`, `view!`). In a repository that depends on such a crate, a change elsewhere in a `.rs` file does not count.
 - `readiness.stale: true`: the `agent-readiness` skill has never checked this repository (`checked: null`) or not for 90 days. It finds what a tool or a recorded decision can settle for every change (a missing lint, a property-testing tool, a digest), which no reviewer here looks for. Tell the user and recommend running it; the panel runs either way.
 - `skip: true`: the PR's own change (its patch-id) is unchanged since the last round, for example after a main merge that touched none of its lines. Report `last_verdict` and stop.
 - `round` above 5: stop and ask the user whether to continue.
@@ -37,7 +38,7 @@ Read the diff. Correctness, Attacker and Smells always run: any edit can add a s
 - `spec` when the PR links an issue (pass `--issue`) or `spec_docs` is non-empty: it checks the change against the issue, the glossary and the decision records;
 - `security` when it touches auth, input parsing, secrets, bot or web surfaces;
 - `data` when it touches migrations, events or the command handlers that record them, projections, or money maths;
-- `ui` when it changes what a user sees and an approved prototype exists (`--prototype`, `--screenshots`);
+- `ui` when `presentation` is non-empty: it reviews how the interface behaves for the person using it, against the repository's own UI rules where it has them. With an approved prototype (`--prototype`, `--screenshots`) it also compares the change with it;
 - `rules` when `rule_topics` is non-empty. Pass `--topics <rule file>` only for a rule area the paths cannot show.
 
 `path_hints` are hints; the diff decides. When you cannot tell whether a reviewer applies, ask the user, naming the reviewer and what made it unclear.

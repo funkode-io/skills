@@ -44,8 +44,16 @@ HINTS = {
                 r"handler|route|api/|parse|deserial|upload|cors|csrf|\.env",
     "data": r"migration|\.sql$|schema|events?[/_.]|event_?store|aggregate|projection|repositor|ledger|balance|price|"
             r"money|amount|decimal|fee|pnl",
-    "ui": r"\.(html|css|scss|tsx|jsx|vue|svelte)$|templates/|assets/|web/|ui/|static/",
 }
+# Presentation code, which `ui` reviews: by path, and in Rust by the macro a UI crate writes
+# markup in. Where the repository depends on such a crate, a `.rs` file counts only for the
+# changed lines inside an invocation of its macro.
+MARKUP = (r"\.(html|css|scss|tsx|jsx|vue|svelte)$|"
+          r"(templates|assets|web|ui|static)/(?!.*\.(ya?ml|json|xlsx?|csv|toml)$)")
+MACROS = {"dioxus": "rsx", "maud": "html", "yew": "html", "leptos": "view", "sycamore": "view"}
+DEPENDS = r"(?m)^(?:\[[\w.-]*dependencies\.)?(%s)\b" % "|".join(MACROS)
+RUST_SKIP = re.compile(r"""//[^\n]*|/\*|b?r(#*)"[\s\S]*?"\1|b?"(?:\\[\s\S]|[^"\\])*"|"""
+                       r"""b?'(?:\\.[^'\n]*|[^'\\\n])'""")
 RULE_FILES = ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
 GLOSSARIES = ["GLOSSARY.md", "CONTEXT.md"]
 SPEC_GLOBS = GLOSSARIES + ["docs/adr/*.md", "docs/adrs/*.md", "adr/*.md", "docs/decisions/*.md"]
@@ -277,6 +285,79 @@ def readiness(repo):
     return {"checked": m.group(1), "days": days, "stale": days > READINESS_DAYS}
 
 
+def rust_code(src):
+    """Rust source with comments and literals blanked, so its delimiters can be matched."""
+    out, pos = [], 0
+    while True:
+        m = RUST_SKIP.search(src, pos)
+        if not m:
+            return "".join(out) + src[pos:]
+        end = m.end()
+        depth = 1 if m.group() == "/*" else 0  # block comments nest
+        while depth:
+            c = re.compile(r"/\*|\*/").search(src, end)
+            if not c:
+                end = len(src)
+                break
+            depth, end = depth + (1 if c.group() == "/*" else -1), c.end()
+        out += [src[pos:m.start()], re.sub(r"[^\n]", " ", src[m.start():end])]
+        pos = end
+
+
+def macro_lines(src, macros):
+    """The lines of Rust source inside an invocation of one of the macros."""
+    code, lines = rust_code(src), set()
+    for m in re.finditer(r"\b(?:%s)\s*!\s*[({\[]" % "|".join(macros), code):
+        depth, i = 0, m.end() - 1
+        while i < len(code):
+            depth += (code[i] in "({[") - (code[i] in ")}]")
+            if not depth:
+                break
+            i += 1
+        lines.update(range(code.count("\n", 0, m.start()) + 1, code.count("\n", 0, i) + 2))
+    return lines
+
+
+def presentation(repo, base_sha, files):
+    """The changed files that hold what a user sees, with the changed lines where a macro decided."""
+    def at(rev, path):
+        r = subprocess.run(["git", "-C", repo, "show", "%s:%s" % (rev, path)],
+                           capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else ""
+
+    macros = sorted({MACROS[c] for p in tracked(repo) if os.path.basename(p) == "Cargo.toml"
+                     for c in re.findall(DEPENDS, at("HEAD", p))})
+    found = []
+    for f in files:
+        if not (macros and f.endswith(".rs")):
+            if re.search(MARKUP, f, re.I):
+                found.append({"file": f, "by": "path"})
+            continue
+        old, new = set(), set()
+        for m in re.finditer(r"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@",
+                             git(repo, "diff", "-U0", base_sha, "HEAD", "--", f)):
+            a, b, c, d = (1 if x is None else int(x) for x in m.groups())
+            old.update(range(a, a + b))
+            new.update(range(c, c + d))
+        lines = sorted(new & macro_lines(at("HEAD", f), macros))
+        removed = old & macro_lines(at(base_sha, f), macros)
+        if lines or removed:
+            found.append({"file": f, "by": ", ".join(x + "!" for x in macros),
+                          "lines": spans(lines), "removed": len(removed)})
+    return found
+
+
+def spans(lines):
+    """Sorted line numbers as ranges: [3, 4, 5, 9] is "3-5, 9"."""
+    runs = []
+    for n in lines:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ", ".join(str(a) if a == b else "%d-%d" % (a, b) for a, b in runs)
+
+
 def tracked(repo):
     if repo not in _TRACKED:
         _TRACKED[repo] = git(repo, "ls-files").splitlines()
@@ -318,6 +399,7 @@ def facts(repo, base, ledger):
         "path_hints": {k: v for k, v in hints.items() if v},
         "rule_topics": rule_topics(repo, files),
         "spec_docs": docs, "spec_digest": digests, "spec_undigested": undigested,
+        "presentation": presentation(repo, base_sha, files),
         "readiness": readiness(repo),
         "_diff": diff,
     }
@@ -539,6 +621,24 @@ def spec_brief(f):
                 ", ".join(f["spec_digest"]), ", ".join(f["spec_undigested"]) or "none"))
 
 
+def ui_brief(f, a):
+    """What `ui` is handed: the presentation code in scope, the rule files that cover it, and the
+    approved prototype when there is one."""
+    shown = [x for x in f["presentation"] if x["file"] in f["scope"]]
+    names = {x["file"] for x in shown}
+    rules = sorted({r for t in f["rule_topics"] if names & set(t["files"]) for r in t["rules"]})
+    lines = ["Presentation code the change touches: %s." % ("; ".join(
+        x["file"] + (" (changed lines inside %s: %s)" % (x["by"], x["lines"] or "removals only")
+                     if "lines" in x else "") for x in shown)
+        or "none found by path or macro; find it in the diff"),
+        "Rule files that cover it: %s." % (", ".join(rules) or "none")]
+    if a.prototype:
+        lines.append("\n%s\nApproved prototype: %s\nScreenshots of the change: %s" % (
+            prompt_file("ui-prototype"), os.path.abspath(a.prototype),
+            a.screenshots or "none given; say so as attention"))
+    return "\n".join(lines)
+
+
 def prompt_file(name):
     with open(os.path.join(PROMPTS, name + ".md"), encoding="utf-8") as fh:
         return fh.read()
@@ -584,10 +684,9 @@ def build_jobs(a, f, issue_path, work, declined):
         if name == "spec":
             job["system"] += "\n\n" + spec_brief(f)
         if name == "ui":
-            job["add_dirs"] = [d for d in (os.path.dirname(os.path.abspath(a.prototype)),
-                                          a.screenshots) if d]
-            job["system"] += "\n\nApproved prototype: %s\nScreenshots of the change: %s" % (
-                os.path.abspath(a.prototype), a.screenshots or "none given; say so as attention")
+            job["add_dirs"] = [d for d in (a.prototype and os.path.dirname(
+                os.path.abspath(a.prototype)), a.screenshots) if d]
+            job["system"] += "\n\n" + ui_brief(f, a)
         jobs.append(job)
     seen = set()
     if "rules" in a.reviewers:
@@ -881,8 +980,6 @@ def cmd_run(a):
     unknown = [r for r in chosen if r not in ALWAYS + OPTIONAL]
     if unknown:
         die("unknown reviewers: %s" % ", ".join(unknown))
-    if "ui" in chosen and not a.prototype:
-        die("ui needs --prototype (the approved prototype HTML)")
     a.reviewers = ALWAYS + [r for r in OPTIONAL if r in chosen]
     ledger = load_ledger(a.ledger)
     f = facts(a.repo, a.base, ledger)
@@ -1011,7 +1108,7 @@ def main():
     r.add_argument("--issue-repo", help="owner/repo when --issue is a bare number of another repo")
     r.add_argument("--topics", nargs="*", default=[],
                    help="extra rule files the assessment found that paths cannot show")
-    r.add_argument("--prototype", help="approved prototype HTML; enables ui")
+    r.add_argument("--prototype", help="approved prototype HTML; ui also compares against it")
     r.add_argument("--screenshots", help="directory of screenshots of the change, for ui")
     r.add_argument("--out", help="directory for raw outputs and report.md")
     r.add_argument("--allow-domain", nargs="*", default=[],
