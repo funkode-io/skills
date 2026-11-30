@@ -23,8 +23,9 @@ Reviewers run on the Claude login of whoever runs the panel (`claude` must be lo
 
 ## 1. Plan
 
-`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs and `spec_docs` (the glossary and decision records).
+`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs, `spec_docs` (the glossary and decision records) and `spec_digest`.
 
+- `spec_digest` is the index of the decision records (`README.md` or `index.md` beside them) when its table has a `Rule` column: per record its number, the decision, the rule a change must keep and its status. `spec` then reads the digest and opens only the records the change touches, plus those in `spec_undigested`, which no row names. A row says what its record says: `spec` reports a row that says more than its record and does not apply it. With no digest `spec` chooses the records to read from their file names, and the report warns of it and names the ones it opened.
 - `skip: true`: the PR's own change (its patch-id) is unchanged since the last round, for example after a main merge that touched none of its lines. Report `last_verdict` and stop.
 - `round` above 5: stop and ask the user whether to continue.
 
@@ -49,7 +50,7 @@ python3 $PANEL run --repo . --ledger $LEDGER --model <reviewer model> --implemen
   --reviewers correctness,attacker,smells,spec,rules --issue <N> --out <scratch dir>
 ```
 
-The reviewer model differs from the one that wrote the change. The script picks the depth: rounds 1-2 review the whole diff at high effort; round 3 on reviews only files whose own change moved, blocking findings only. After a main merge, only files whose own change moved are reviewed, in any round. Exit 2 means a session failed: rerun, the ledger is untouched. The report ends with the tool calls refused to the reviewers: a session is never asked, so that list is the only sign that a reviewer could not read something.
+The reviewer model differs from the one that wrote the change. The script picks the depth: rounds 1-2 review the whole diff at high effort; round 3 on reviews only files whose own change moved, blocking findings only. After a main merge, only files whose own change moved are reviewed, in any round. Exit 2 means a session failed: rerun, the ledger is untouched. The report names the decision records `spec` opened, taken from its tool calls (every session's messages are in `<out>/<reviewer>.jsonl`). It ends with the tool calls refused to the reviewers: a session is never asked, so that list is the only sign that a reviewer could not read something.
 
 ## 4. Post
 
