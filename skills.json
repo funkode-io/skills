@@ -9,6 +9,7 @@
     "writing-for-agents"
   ],
   "funkode-io/skills": [
+    "agent-readiness",
     "implement-frontier",
     "publish-release",
     "review-panel",

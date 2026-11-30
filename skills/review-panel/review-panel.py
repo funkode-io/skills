@@ -16,6 +16,7 @@ untouched), 3 round limit, 1 usage or setup error.
 """
 import argparse
 import concurrent.futures
+import datetime
 import fnmatch
 import json
 import os
@@ -49,6 +50,9 @@ RULE_FILES = ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
 GLOSSARIES = ["GLOSSARY.md", "CONTEXT.md"]
 SPEC_GLOBS = GLOSSARIES + ["docs/adr/*.md", "docs/adrs/*.md", "adr/*.md", "docs/decisions/*.md"]
 INDEXES = ("readme.md", "index.md")
+# Written by the `agent-readiness` skill, which checks the repository and not a change.
+READINESS = "docs/agents/agent-readiness.md"
+READINESS_DAYS = 90
 
 FINDING = {
     "type": "object",
@@ -263,6 +267,16 @@ def spec_digest(repo, docs):
     return digests, [p for p in records(docs) if not in_a_row(p)] if digests else []
 
 
+def readiness(repo):
+    """When the `agent-readiness` skill last checked the repository, from the record it commits."""
+    m = READINESS in tracked(repo) and re.search(
+        r"Last checked: (\d{4}-\d{2}-\d{2})", git(repo, "show", "HEAD:" + READINESS))
+    if not m:
+        return {"checked": None, "stale": True}
+    days = (datetime.date.today() - datetime.date.fromisoformat(m.group(1))).days
+    return {"checked": m.group(1), "days": days, "stale": days > READINESS_DAYS}
+
+
 def tracked(repo):
     if repo not in _TRACKED:
         _TRACKED[repo] = git(repo, "ls-files").splitlines()
@@ -304,6 +318,7 @@ def facts(repo, base, ledger):
         "path_hints": {k: v for k, v in hints.items() if v},
         "rule_topics": rule_topics(repo, files),
         "spec_docs": docs, "spec_digest": digests, "spec_undigested": undigested,
+        "readiness": readiness(repo),
         "_diff": diff,
     }
 

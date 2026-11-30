@@ -23,9 +23,10 @@ Reviewers run on the Claude login of whoever runs the panel (`claude` must be lo
 
 ## 1. Plan
 
-`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs, `spec_docs` (the glossary and decision records) and `spec_digest`.
+`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs, `spec_docs` (the glossary and decision records), `spec_digest` and `readiness`.
 
 - `spec_digest` is the index of the decision records (`README.md` or `index.md` beside them) when its table has a `Rule` column: per record its number, the decision, the rule a change must keep and its status. `spec` then reads the digest and opens only the records the change touches, plus those in `spec_undigested`, which no row names. A row says what its record says: `spec` reports a row that says more than its record and does not apply it. With no digest `spec` chooses the records to read from their file names, and the report warns of it and names the ones it opened.
+- `readiness.stale: true`: the `agent-readiness` skill has never checked this repository (`checked: null`) or not for 90 days. It finds what a tool or a recorded decision can settle for every change (a missing lint, a property-testing tool, a digest), which no reviewer here looks for. Tell the user and recommend running it; the panel runs either way.
 - `skip: true`: the PR's own change (its patch-id) is unchanged since the last round, for example after a main merge that touched none of its lines. Report `last_verdict` and stop.
 - `round` above 5: stop and ask the user whether to continue.
 
