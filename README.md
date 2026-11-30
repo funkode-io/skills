@@ -12,6 +12,7 @@ Agent skills I wrote, kept in one place so any agent can install them.
 | [`stack-on-pr`](skills/stack-on-pr) | Same, but for the tickets a still-open PR unblocks — stacked on that PR's branch. |
 | [`publish-release`](skills/publish-release) | Cut a Rust workspace release: bump, tag, `cargo publish` in dependency order, and release notes with sample code for new API and a migration for every breaking change. |
 | [`agent-readiness`](skills/agent-readiness) | Check whether a repository is ready for agent coding and review: a script reads the manifests, CI workflows, hooks, rule files and decision records, and reports each gap (no property-testing tool, a lint that lets a panic through, no ceiling on always-on rules, a stale ADR digest) with the change that closes it. The owner picks the changes and they land in a pull request. Rust in this version. |
+| [`compact-adrs`](skills/compact-adrs) | Compact a repository's decision records so each decision is stated once, as it stands today: the owner settles the records still marked proposed, superseded ones are removed with a row that says where their text is, amendments are folded into the record they amend, contradictions and rules narrower than their reasoning are put to the owner, and the digest `review-panel` reads is written. A script lists the records and checks the result; the changes land in one pull request, one commit per step. |
 | [`rules-review`](skills/rules-review) | Keep rules and memory lean: ask four questions of every rule (discoverable? already known? shorter? lasting idea or steps?) and propose deletions and rewrites for the owner to approve. |
 
 ## Install
@@ -110,6 +111,7 @@ skills/
   spar-with-copilot/SKILL.md
   review-panel/SKILL.md, review-panel.py, reviewers/*.md
   agent-readiness/SKILL.md, agent-readiness.py
+  compact-adrs/SKILL.md, compact-adrs.py
 skills.json                 my global skill set
 bin/funkode-skills.mjs      install / check for skills.json
 ```

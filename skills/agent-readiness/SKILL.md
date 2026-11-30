@@ -28,30 +28,18 @@ For a `gap`, search the rule files and decision records in your own words before
 
 Done when every `by: search` fact has a line you read behind it, or is confirmed missing.
 
-## 3. Judge the decision records
+## 3. Brief the owner
 
-A record holds for the case nobody has met yet only when its rule reaches as far as its reasoning. Read every decision record in full. A record is **narrow** when its reasoning is about a class of things and its rule names one member of that class. Report it with:
+Gaps first, then notes. For each: what is missing, the evidence, the exact change, and what the change will cost today (the measured count of sites a lint flags). Then ask which changes to apply: all, a selection, or none, and whether to open a pull request with them.
 
-- the sentence of reasoning and the sentence of rule, quoted;
-- a member of the class the rule leaves out;
-- the rule in the class's terms. It says what the quoted reasoning already decided and nothing more.
+## 4. Apply what the owner chose
 
-A case the reasoning is silent on is a new decision, and belongs to the owner: list it as a question, apart from the narrow records. A record that only restates general practice, or what the code or the language already guarantees, is reported for removal.
+On a new branch. A lint goes in together with the repair of every site it flags, so the pull request passes CI. The gaps in the decision records (`adr-*`) are closed by the `compact-adrs` skill, in a pull request of their own.
 
-Done when every record is listed as general, narrow or redundant, each narrow one with its quotes.
-
-## 4. Brief the owner
-
-Gaps first, then narrow records, then notes. For each: what is missing, the evidence, the exact change, and what the change will cost today (the measured count of sites a lint flags). Then ask which changes to apply: all, a selection, or none, and whether to open a pull request with them.
-
-## 5. Apply what the owner chose
-
-On a new branch. A lint goes in together with the repair of every site it flags, so the pull request passes CI. A narrow record gets the wording the owner approved, in the record itself and in its row of the digest.
-
-## 6. Record the run
+## 5. Record the run
 
 ```bash
 python3 <this skill's directory>/agent-readiness.py --repo . --record
 ```
 
-Run it after the changes, so `docs/agents/agent-readiness.md` holds the repository as the pull request leaves it: the date, the commit, and every check with its status. Add your findings from step 3 under a `## Decision records` heading. Commit it with the changes, or alone when the owner applied none: `review-panel` reads its date on every pull request.
+Run it after the changes, so `docs/agents/agent-readiness.md` holds the repository as the pull request leaves it: the date, the commit, and every check with its status. Commit it with the changes, or alone when the owner applied none: `review-panel` reads its date on every pull request.
