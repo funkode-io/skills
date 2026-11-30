@@ -10,6 +10,7 @@
   ],
   "funkode-io/skills": [
     "agent-readiness",
+    "compact-adrs",
     "implement-frontier",
     "publish-release",
     "review-panel",

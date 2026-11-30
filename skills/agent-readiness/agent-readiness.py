@@ -32,6 +32,7 @@ RULE_FILES = ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
 GLOSSARIES = ["GLOSSARY.md", "CONTEXT.md"]
 SPEC_GLOBS = GLOSSARIES + ["docs/adr/*.md", "docs/adrs/*.md", "adr/*.md", "docs/decisions/*.md"]
 INDEXES = ("readme.md", "index.md")
+COMPACT = "; the `compact-adrs` skill does this for every record and writes the digest"
 MANIFESTS = {"Cargo.toml": "rust", "package.json": "javascript or typescript",
              "pyproject.toml": "python", "pom.xml": "java", "build.gradle": "java",
              "build.gradle.kts": "kotlin", "go.mod": "go"}
@@ -292,7 +293,8 @@ def check_records(repo):
         first = fact("adr-digest", "gap", ["%d decision records, no index with a `Rule` column"
                                            % len(recs)],
                      fix="an index (README.md) beside the records: one row per record with its "
-                         "number, the decision, the rule a change must keep, and its status")
+                         "number, the decision, the rule a change must keep, and its status"
+                         + COMPACT)
     else:
         first = fact("adr-digest", "gap" if undigested else "ok",
                      ["%s: no row names it" % p for p in undigested] or digests)
@@ -300,8 +302,9 @@ def check_records(repo):
 
 
 def standing(repo, recs):
-    """Records a later one replaced or changed, read from the status lines: a record whose status
-    is superseded, and a record that says it was amended or that a later record says it amends."""
+    """Records a later one replaced or changed, and records never confirmed, read from the status
+    lines: a record whose status is superseded, a record that says it was amended or that a later
+    record says it amends, and a record still marked proposed."""
     status, by_number = {}, {}
     for p in recs:
         lines = read(repo, p).splitlines()[:15]
@@ -323,15 +326,23 @@ def standing(repo, recs):
                 target = by_number.get(int(n))
                 if target and target not in gone and target != p:
                     amended.setdefault(target, "%s says it changes it" % os.path.basename(p))
+    proposed = sorted(p for p, s in status.items() if re.match(r"(?i)(proposed|draft|pending)\b", s))
+
+    def counted(check, found, what, fix):
+        """The count leads the evidence: it is the line the record keeps."""
+        lines = ["%s: %s" % (p, why) for p, why in sorted(found.items())]
+        return fact(check, "gap" if found else "ok",
+                    ["%d of %d records %s" % (len(found), len(recs), what)] + lines if found else [],
+                    count=len(found), fix=fix + COMPACT if found else None)
     return [
-        fact("adr-superseded-standing", "gap" if gone else "ok",
-             ["%s: %s" % (p, status[p][:120]) for p in gone],
-             fix="delete the file and keep its row in the index, with the record that replaced "
-                 "it" if gone else None),
-        fact("adr-amended", "gap" if amended else "ok",
-             ["%s: %s" % (p, why) for p, why in sorted(amended.items())],
-             fix="fold each amendment into the record it amends, so a decision is stated once"
-             if amended else None)]
+        counted("adr-superseded-standing", {p: status[p][:120] for p in gone},
+                "superseded and still in the directory",
+                "delete the file and keep its row in the index, with the record that replaced it"),
+        counted("adr-amended", amended, "changed by a later record",
+                "fold each amendment into the record it amends, so a decision is stated once"),
+        counted("adr-proposed", {p: status[p][:120] for p in proposed}, "still marked proposed",
+                "the owner says of each whether it is in force or withdrawn: a record on the "
+                "default branch is held to from the day it is written")]
 
 
 # --- Rust ----------------------------------------------------------------------------------
