@@ -22,7 +22,6 @@ import fnmatch
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -578,7 +577,7 @@ def check_rust(repo, ci, hooks, hook_files, want_measure):
     return out
 
 
-# --- stances and the machine ---------------------------------------------------------------
+# --- stances -------------------------------------------------------------------------------
 
 def check_stances(repo):
     always, scoped, unscoped = rules(repo)
@@ -617,16 +616,6 @@ def check_stances(repo):
     return out
 
 
-def check_machine():
-    rtk = shutil.which("rtk")
-    if not rtk:
-        return [fact("rtk", "note", ["`rtk` is not on PATH"], scope="machine",
-                     docs="https://github.com/rtk-ai/rtk",
-                     fix="install it, then `rtk init -g` to wire it into the agent")]
-    gain = subprocess.run([rtk, "gain"], capture_output=True, text=True).stdout.strip().splitlines()
-    return [fact("rtk", "ok", [rtk] + [x.strip() for x in gain if x.strip()][:8], scope="machine")]
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--repo", default=".")
@@ -648,13 +637,12 @@ def main():
     checks = check_context(repo, ci) + check_records(repo)
     if "rust" in languages:
         checks += check_rust(repo, ci, hooks, hook_files, a.measure)
-    checks += check_stances(repo) + check_machine()
+    checks += check_stances(repo)
     head = git(repo, "rev-parse", "--short", "HEAD").strip()
     gaps = [c["check"] for c in checks if c["status"] == "gap"]
     if a.record:
         rows = ["| `%s` | %s | %s |" % (c["check"], c["status"], " ".join(
-            (c["evidence"] or [""])[0].replace("|", "\\|").split())[:200])
-                for c in checks if c.get("scope") != "machine"]
+            (c["evidence"] or [""])[0].replace("|", "\\|").split())[:200]) for c in checks]
         os.makedirs(os.path.join(repo, os.path.dirname(RECORD)), exist_ok=True)
         with open(os.path.join(repo, RECORD), "w", encoding="utf-8") as fh:
             fh.write("# Agent readiness\n\nLast checked: %s at `%s`, by the `agent-readiness` "
