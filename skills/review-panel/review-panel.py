@@ -46,8 +46,9 @@ HINTS = {
     "ui": r"\.(html|css|scss|tsx|jsx|vue|svelte)$|templates/|assets/|web/|ui/|static/",
 }
 RULE_FILES = ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
-SPEC_GLOBS = ["GLOSSARY.md", "CONTEXT.md", "docs/adr/*.md", "docs/adrs/*.md", "adr/*.md",
-                   "docs/decisions/*.md"]
+GLOSSARIES = ["GLOSSARY.md", "CONTEXT.md"]
+SPEC_GLOBS = GLOSSARIES + ["docs/adr/*.md", "docs/adrs/*.md", "adr/*.md", "docs/decisions/*.md"]
+INDEXES = ("readme.md", "index.md")
 
 FINDING = {
     "type": "object",
@@ -235,6 +236,33 @@ def spec_docs(repo):
     return sorted(p for p in tracked(repo) if any(fnmatch.fnmatch(p, g) for g in SPEC_GLOBS))
 
 
+def records(docs):
+    """The decision records among the spec documents: not a glossary, not an index."""
+    return [p for p in docs if p not in GLOSSARIES and os.path.basename(p).lower() not in INDEXES]
+
+
+def spec_digest(repo, docs):
+    """Deterministic: an index of the decision records is a digest when its table has a `Rule`
+    column. Returns the digests and the records no row of a digest names; `spec` reads those in
+    full. With no digest both are empty and `spec` chooses what to read."""
+    digests, named = [], ""
+    for p in docs:
+        if os.path.basename(p).lower() not in INDEXES:
+            continue
+        lines = [x.strip() for x in git(repo, "show", "HEAD:" + p).splitlines()]
+        if any(re.search(r"\|\s*rules?\b", head, re.I) and re.fullmatch(r"\|[\s:|-]+", rule)
+               for head, rule in zip(lines, lines[1:])):
+            digests.append(p)
+            named += "\n".join(x for x in lines if x.startswith("|")) + "\n"
+
+    def in_a_row(p):
+        name = os.path.basename(p)
+        number = re.match(r"\d+", name)
+        return name in named or bool(number and re.search(
+            r"(?m)^\|\D*%s\D*\|" % number.group(), named))
+    return digests, [p for p in records(docs) if not in_a_row(p)] if digests else []
+
+
 def tracked(repo):
     if repo not in _TRACKED:
         _TRACKED[repo] = git(repo, "ls-files").splitlines()
@@ -264,6 +292,8 @@ def facts(repo, base, ledger):
     # change moved since the last reviewed round.
     scope = files if nxt <= 2 and not only_merges else changed
     hints = {k: [f for f in files if re.search(rx, f, re.I)] for k, rx in HINTS.items()}
+    docs = spec_docs(repo)
+    digests, undigested = spec_digest(repo, docs)
     return {
         "base": base, "base_sha": base_sha, "head": head, "patch_id": pid,
         "files": files, "per_file": per_file, "changed_since_last": changed,
@@ -273,7 +303,7 @@ def facts(repo, base, ledger):
         "last_verdict": ledger.get("verdict"), "last_round": ledger.get("round", 0),
         "path_hints": {k: v for k, v in hints.items() if v},
         "rule_topics": rule_topics(repo, files),
-        "spec_docs": spec_docs(repo),
+        "spec_docs": docs, "spec_digest": digests, "spec_undigested": undigested,
         "_diff": diff,
     }
 
@@ -368,7 +398,7 @@ def run_claude(job, a):
     tools = job.get("tools", READ_ONLY)
     argv = ["claude", "-p", "--no-session-persistence", "--setting-sources", "",
             "--strict-mcp-config", "--model", a.model, "--effort", job["effort"],
-            "--permission-mode", "dontAsk", "--output-format", "json",
+            "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose",
             "--tools", ",".join(sorted({t.split("(")[0] for t in tools})),
             "--allowedTools", *tools,
             "--json-schema", json.dumps(job["schema"]),
@@ -382,10 +412,13 @@ def run_claude(job, a):
         # The prompt goes on stdin: a positional after variadic --add-dir would be read as a dir.
         r = subprocess.run(argv, cwd=job["cwd"], env=isolated_env(), input=job["prompt"],
                            capture_output=True, text=True, timeout=a.timeout)
-        raw = r.stdout
-        err = r.stderr if r.returncode else ""
+        stream, err = r.stdout, r.stderr if r.returncode else ""
     except subprocess.TimeoutExpired:
-        raw, err = "", "timeout after %ss" % a.timeout
+        stream, err = "", "timeout after %ss" % a.timeout
+    # The stream is every message of the session; its last line is the result.
+    with open(log + "l", "w") as fh:
+        fh.write(stream)
+    raw = (stream.strip().splitlines() or [""])[-1]
     with open(log, "w") as fh:
         fh.write(raw or err)
     return name, parse(raw), err or failure(raw), round(time.time() - start)
@@ -440,6 +473,57 @@ def refused(out_dir, names):
     return lines
 
 
+def opened(out_dir, name, root):
+    """The files a session read with `Read`, as paths in its copy of the repository: taken from
+    its tool calls, not from what it says it read. None when the calls are not on record."""
+    calls, failed = {}, set()
+    try:
+        with open(os.path.join(out_dir, name + ".jsonl"), encoding="utf-8") as fh:
+            for line in fh:
+                message = json.loads(line).get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                for block in content if isinstance(content, list) else []:
+                    if block.get("type") == "tool_use" and block.get("name") == "Read":
+                        calls[block["id"]] = (block.get("input") or {}).get("file_path", "")
+                    if block.get("type") == "tool_result" and block.get("is_error"):
+                        failed.add(block.get("tool_use_id"))
+    except (OSError, ValueError, AttributeError, KeyError):
+        return None
+    root = os.path.realpath(root)
+    return {os.path.relpath(os.path.realpath(os.path.join(root, path)), root)
+            for call, path in calls.items() if call not in failed}
+
+
+def spec_reading(f, read):
+    """One report line: the decision records `spec` opened, and a warning when the repository has
+    no digest and it chose them from their file names."""
+    all_ = records(f["spec_docs"])
+    if not all_:
+        return ""
+    if read is None:
+        return "⚠ What `spec` read is not on record."
+    hit = [os.path.basename(p) for p in all_ if p in read]
+    count = "%d of %d decision records%s" % (len(hit), len(all_), ": " + ", ".join(
+        "`%s`" % x for x in hit) if 0 < len(hit) < len(all_) else "")
+    digests = ", ".join("`%s`" % p for p in f["spec_digest"])
+    if not digests:
+        return ("⚠ The decision records have no digest (an index whose table has a `Rule` "
+                "column), so `spec` chose which to read from their file names. It opened %s." % count)
+    if not all(p in read for p in f["spec_digest"]):
+        return "⚠ `spec` did not open the digest %s. It opened %s." % (digests, count)
+    return "`spec` read the digest %s and opened %s." % (digests, count)
+
+
+def spec_brief(f):
+    """What `spec` is told about: the digest when there is one, else every document."""
+    if not f["spec_digest"]:
+        return "Glossary and decision records: %s." % (", ".join(f["spec_docs"]) or "none")
+    return ("Glossary: %s.\nDigest of the decision records: %s.\nRecords the digest does not "
+            "name, to read in full: %s." % (
+                ", ".join(p for p in f["spec_docs"] if p in GLOSSARIES) or "none",
+                ", ".join(f["spec_digest"]), ", ".join(f["spec_undigested"]) or "none"))
+
+
 def prompt_file(name):
     with open(os.path.join(PROMPTS, name + ".md"), encoding="utf-8") as fh:
         return fh.read()
@@ -483,8 +567,7 @@ def build_jobs(a, f, issue_path, work, declined):
                                       f["base_sha"])
             job["tools"] = EXEC
         if name == "spec":
-            job["system"] += "\n\nGlossary and decision records: %s." % (
-                ", ".join(f["spec_docs"]) or "none")
+            job["system"] += "\n\n" + spec_brief(f)
         if name == "ui":
             job["add_dirs"] = [d for d in (os.path.dirname(os.path.abspath(a.prototype)),
                                           a.screenshots) if d]
@@ -537,6 +620,8 @@ def render(f, colour, checked, timings, inline=None):
     out.append("Round %d · %s · patch-id %s · reviewers: %s" % (
         f["round"], f["head"][:12], f["patch_id"][:12],
         ", ".join("%s %ss" % (n, s) for n, s in timings)))
+    if checked.get("spec_reading"):
+        out += ["", checked["spec_reading"]]
     if inline:
         out += ["", inline]
     if checked["findings"]:
@@ -874,6 +959,9 @@ def cmd_run(a):
             checked["findings"] = [x for x in checked["findings"] if x["severity"] == "blocking"]
         colour = verdict(checked, f["blocking_only"])
         checked["refused"] = refused(a.out, [n for n, _ in timings])
+        if "spec" in results:
+            checked["spec_reading"] = spec_reading(f, opened(
+                a.out, "spec", next(j["cwd"] for j in jobs if j["name"] == "spec")))
         report = render(f, colour, checked, timings)
         with open(os.path.join(a.out, "report.md"), "w") as fh:
             fh.write(report + "\n")
