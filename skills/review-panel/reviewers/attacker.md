@@ -8,7 +8,6 @@ Prove every bug by running it: a test you add, a script, a command against the b
 
 - When the repository has a property-based testing tool (proptest or quickcheck for Rust, fast-check for TypeScript and JavaScript, Hypothesis for Python, jqwik for Java), write the property with it and let the tool generate the inputs. Do not write your own input generator. When it finds a counterexample, the finding's `proof.command` is an ordinary test fixed on the smallest failing input, so that it fails the same way on every run.
 - When the property holds and no test in the repository checks it, report a `note` with no proof: name the property and the code that relies on it, and give the property test to add, written with the repository's tool.
-- When the repository has no such tool and the change relies on a property, report one `note` with no proof: name the properties that go unchecked, strongly recommend adding the standard tool for the language, and point to its documentation (<https://proptest-rs.github.io/proptest/>, <https://fast-check.dev>, <https://hypothesis.readthedocs.io>). Then go on with inputs you choose by hand.
 
 Stay inside this directory. Use no databases, network services, credentials or production config; when proving a bug needs one, describe it under `attention` instead.
 
