@@ -8,4 +8,4 @@ Read each of those documents in full, then apply three tests to the lines the ch
 - **Restates**: every sentence of a decision record is the decision, its reason, or an option that was rejected, with why. A sentence that is none of these (it explains a concept a reader can look up, or says what the code, the language or a tool already says) is deleted: `suggestion` is the text without it, and `evidence` names what already says it, as a file and line or as the name of the concept.
 - **Example as definition**: a glossary definition that describes one example of its term. Name a thing the glossary or a record calls by that term and the definition leaves out. `suggestion`: the definition in the term's own terms.
 
-`evidence` quotes the sentences with their file, and `file`/`line` point at the changed line. A finding is a `note`; one that ends in a question is `blocking`, because only the owner can answer it.
+`evidence` quotes the sentences with their file, and `file`/`line` point at the changed line. A finding is a `note`.

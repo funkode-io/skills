@@ -88,6 +88,8 @@ FINDING = {
                                            "those lines, complete and indented; empty deletes"}}},
     },
 }
+BRIEF = {"bullets": {"type": "array", "items": {"type": "string"}},
+         "questions": {"type": "array", "items": {"type": "string"}}}
 REVIEWER_SCHEMA = {
     "type": "object",
     "required": ["findings"],
@@ -101,13 +103,16 @@ CHECKER_SCHEMA = {
     "type": "object",
     "required": ["findings", "preexisting", "attention", "dropped"],
     "properties": {
-        "findings": {"type": "array", "items": {**FINDING, "properties": {
-            **FINDING["properties"], "reviewers": {"type": "array", "items": {"type": "string"}},
+        "findings": {"type": "array", "items": {**FINDING, "required": FINDING["required"] + [
+            "bullets"], "properties": {
+            **FINDING["properties"], **BRIEF,
+            "reviewers": {"type": "array", "items": {"type": "string"}},
             "same_as": {"type": "string", "description": "title of the open earlier finding this "
                                                          "repeats"}}}},
         "preexisting": {"type": "array", "items": {
-            "type": "object", "required": ["title", "file", "line", "problem", "effort", "fix"],
-            "properties": {"title": {"type": "string"}, "file": {"type": "string"},
+            "type": "object",
+            "required": ["title", "file", "line", "problem", "effort", "fix", "bullets"],
+            "properties": {**BRIEF, "title": {"type": "string"}, "file": {"type": "string"},
                            "line": {"type": "integer"}, "problem": {"type": "string"},
                            "effort": {"enum": ["easy", "hard"]}, "fix": {"type": "string"}}}},
         "attention": {"type": "array", "items": {"type": "string"}},
@@ -844,26 +849,12 @@ def render(f, colour, checked, timings, inline=None):
         out += ["", inline]
     if checked["findings"]:
         out += ["", "#### Findings outside the diff" if inline else "#### Findings"]
-        for x in checked["findings"]:
-            out.append("- **%s** `%s:%s` (%s; %s) — %s" % (
-                x["title"], x["file"], x["line"], x["severity"], ", ".join(x.get("reviewers", [])),
-                x["problem"]))
-            if x.get("evidence"):
-                out.append("  - Evidence: %s" % x["evidence"])
-            if x.get("proof", {}).get("command"):
-                out.append("  - Proof: `%s` → %s" % (x["proof"]["command"],
-                                                    x["proof"].get("output", "")[:500]))
-            if x.get("suggestion"):
-                s = x["suggestion"]
-                out.append("  - Suggested lines %d-%d:\n%s" % (
-                    s["start_line"], s["end_line"],
-                    re.sub(r"(?m)^", "    ", fenced(s["replacement"].rstrip("\n")))))
+    for x in checked["findings"]:
+        out += ["", brief(x, where=True)]
     if checked["preexisting"]:
         out += ["", "#### Pre-existing bugs (not this PR's change)"]
-        for x in checked["preexisting"]:
-            act = "fix in this PR with a note" if x["effort"] == "easy" else "propose a follow-up issue"
-            out.append("- **%s** `%s:%s` (%s: %s) — %s Fix: %s" % (
-                x["title"], x["file"], x["line"], x["effort"], act, x["problem"], x["fix"]))
+    for x in checked["preexisting"]:
+        out += ["", brief(x, where=True)]
     if checked["attention"]:
         out += ["", "#### Needs a human look"] + ["- " + x for x in checked["attention"]]
     if checked["dropped"]:
@@ -915,24 +906,33 @@ def anchor(x, files):
     return next(((x["line"], x["line"], False) for h in hunks if x["line"] in h), None)
 
 
-def comment_body(x, suggest):
-    """One finding as a review comment; `suggest` makes its suggestion a one-click block."""
+def brief(x, where=False, suggest=False):
+    """One finding as Markdown, the same wherever it is shown: what the owner decides from first,
+    the reviewer's paragraph and the proof collapsed, the suggestion last so that a one-click
+    block (`suggest`) keeps its button. A finding with no bullets shows its paragraph in their
+    place. `where` names the line when the comment is not on it."""
     label = "%s; %s" % (x["severity"], ", ".join(x.get("reviewers", []))) if x.get(
-        "severity") else "pre-existing, %s" % x["effort"]
-    out = ["**%s** (%s)" % (x["title"], label), "", x["problem"]]
-    if x.get("fix"):
-        out += ["", "Fix: " + x["fix"]]
-    if x.get("evidence"):
-        out += ["", "Evidence: " + x["evidence"]]
+        "severity") else "pre-existing, %s: %s" % (x["effort"], (
+            "fix in this PR with a note" if x["effort"] == "easy" else "propose a follow-up issue"))
+    out = ["**%s**%s (%s)" % (x["title"], " `%s:%s`" % (x["file"], x["line"]) if where else "",
+                              label), ""]
+    bullets = "\n".join("- " + b for b in x.get("bullets") or [])
+    out.append(bullets or x["problem"])
+    if x.get("questions"):
+        out += ["", "To answer:"] + ["- " + q for q in x["questions"]]
+    for name in ("fix", "evidence"):
+        if x.get(name):
+            out += ["", "%s: %s" % (name.capitalize(), x[name])]
+    if bullets:
+        out += ["", "<details><summary>Full reasoning</summary>", "", x["problem"], "", "</details>"]
     if x.get("proof", {}).get("command"):
         out += ["", "<details><summary>Proof</summary>", "", fenced(x["proof"]["command"], "sh"),
                 "", fenced(x["proof"].get("output", "")[:2000]), "", "</details>"]
     s = x.get("suggestion")
-    if s and suggest:
-        out += ["", fenced(s["replacement"].rstrip("\n"), "suggestion")]
-    elif s:
-        out += ["", "Proposed lines %d-%d:" % (s["start_line"], s["end_line"]), "",
-                fenced(s["replacement"].rstrip("\n"))]
+    if s:
+        out += ["", fenced(s["replacement"].rstrip("\n"), "suggestion")] if suggest else [
+            "", "Proposed lines %d-%d:" % (s["start_line"], s["end_line"]), "",
+            fenced(s["replacement"].rstrip("\n"))]
     return "\n".join(out)[:60000]
 
 
@@ -996,7 +996,7 @@ def cmd_post(a):
                 if open_:  # the earlier round's thread carries it: reply there, no new thread
                     open_[-1].update(title=x["title"], round=rnd["round"], outcome=None, say="\n\n".join(
                         filter(None, [open_[-1].get("say"), "Still open in round %d." % rnd["round"],
-                                      comment_body(x, False)])))
+                                      brief(x)])))
                     continue
                 at = anchor(x, files)
                 mark = "<!-- review-panel %d.%d -->" % (rnd["round"], len(new))
@@ -1006,7 +1006,7 @@ def cmd_post(a):
                     rest[kind].append(x)
                     continue
                 c = {"path": x["file"], "line": at[1], "side": "RIGHT",
-                     "body": comment_body(x, at[2]) + "\n\n" + mark}
+                     "body": brief(x, suggest=at[2]) + "\n\n" + mark}
                 if at[0] != at[1]:
                     c.update(start_line=at[0], start_side="RIGHT")
                 comments.append(c)
