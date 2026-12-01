@@ -1,6 +1,6 @@
 ---
 name: review-panel
-description: Review a PR branch with a panel of isolated Claude reviewers (correctness, attacker, smells, spec, security, data, UI, repo rules) run in parallel in fresh sessions, then a checker, ending in a Copilot-style verdict. Use when asked to review a PR or branch locally, replace a Copilot review, or get a PR to approval.
+description: Review a PR branch with a panel of isolated Claude reviewers (correctness, attacker, smells, spec, curator, security, data, UI, repo rules) run in parallel in fresh sessions, then a checker, ending in a Copilot-style verdict. Use when asked to review a PR or branch locally, replace a Copilot review, or get a PR to approval.
 ---
 
 # Review panel
@@ -23,9 +23,10 @@ Reviewers run on the Claude login of whoever runs the panel (`claude` must be lo
 
 ## 1. Plan
 
-`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs, `spec_docs` (the glossary and decision records), `spec_digest`, `presentation` and `readiness`.
+`python3 $PANEL plan --repo . --ledger $LEDGER` prints the round, the files in scope, path hints, the Rules topics matched from `applyTo` globs, `spec_docs` (the glossary and decision records), `spec_digest`, `spec_changed`, `spec_warnings`, `presentation` and `readiness`.
 
 - `spec_digest` is the index of the decision records (`README.md` or `index.md` beside them) when its table has a `Rule` column: per record its number, the decision, the rule a change must keep and its status. `spec` then reads the digest and opens only the records the change touches, plus those in `spec_undigested`, which no row names. A row says what its record says: `spec` reports a row that says more than its record and does not apply it. With no digest `spec` chooses the records to read from their file names, and the report warns of it and names the ones it opened.
+- `spec_changed` lists the glossary and decision records the change adds or edits. `spec_warnings` is what the script can say of them with no reviewer: a record no row of the digest names, a record edited while the digest is left as it was, records changed together with code, and a record that says it supersedes or amends one that still stands. The report prints them under the verdict; they are no part of it. Tell the user.
 - `presentation` lists the changed files that hold what a user sees: markup, style and template files by path, and Rust files by the changed lines that fall inside the macro a UI crate writes markup in (`rsx!`, `html!`, `view!`). In a repository that depends on such a crate, a change elsewhere in a `.rs` file does not count.
 - `readiness.stale: true`: the `agent-readiness` skill has never checked this repository (`checked: null`) or not for 90 days. It finds what a tool or a recorded decision can settle for every change (a missing lint, a property-testing tool, a digest), which no reviewer here looks for. Tell the user and recommend running it; the panel runs either way.
 - `skip: true`: the PR's own change (its patch-id) is unchanged since the last round, for example after a main merge that touched none of its lines. Report `last_verdict` and stop.
@@ -41,6 +42,8 @@ Read the diff. Correctness, Attacker and Smells always run: any edit can add a s
 - `ui` when `presentation` is non-empty: it reviews how the interface behaves for the person using it, against the repository's own UI rules where it has them. With an approved prototype (`--prototype`, `--screenshots`) it also compares the change with it;
 - `rules` when `rule_topics` is non-empty. Pass `--topics <rule file>` only for a rule area the paths cannot show.
 
+`curator` is not yours to choose: the script starts it when `spec_changed` holds the glossary or a decision record, and only then. It reviews that text itself, not the code against it: a rule narrower than its reason, a sentence that is neither the decision, its reason nor a rejected option, a glossary definition that is one example. The checker keeps a finding on those documents by what it quotes (is the text correct, complete, and no longer than that), where a finding on code needs a wrong result.
+
 `path_hints` are hints; the diff decides. When you cannot tell whether a reviewer applies, ask the user, naming the reviewer and what made it unclear.
 
 Done when every reviewer is in or out with a one-line reason.
@@ -52,7 +55,7 @@ python3 $PANEL run --repo . --ledger $LEDGER --model <reviewer model> --implemen
   --reviewers correctness,attacker,smells,spec,rules --issue <N> --out <scratch dir>
 ```
 
-The reviewer model differs from the one that wrote the change. The script picks the depth: rounds 1-2 review the whole diff at high effort; round 3 on reviews only files whose own change moved, blocking findings only. After a main merge, only files whose own change moved are reviewed, in any round. Exit 2 means a session failed: rerun, the ledger is untouched. The report names the decision records `spec` opened, taken from its tool calls (every session's messages are in `<out>/<reviewer>.jsonl`). It ends with the tool calls refused to the reviewers: a session is never asked, so that list is the only sign that a reviewer could not read something.
+The reviewer model differs from the one that wrote the change. The script picks the depth: rounds 1-2 review the whole diff at high effort; round 3 on reviews only files whose own change moved, blocking findings only. After a main merge, only files whose own change moved are reviewed, in any round. Exit 2 means a session failed: rerun, the ledger is untouched. The report names the decision records `spec` read, taken from its tool calls (every session's messages are in `<out>/<reviewer>.jsonl`). It ends with the tool calls refused to the reviewers: a session is never asked, so that list is the only sign that a reviewer could not read something.
 
 ## 4. Post
 

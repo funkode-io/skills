@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import datetime
 import fnmatch
+import glob
 import json
 import os
 import re
@@ -58,6 +59,10 @@ RULE_FILES = ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
 GLOSSARIES = ["GLOSSARY.md", "CONTEXT.md"]
 SPEC_GLOBS = GLOSSARIES + ["docs/adr/*.md", "docs/adrs/*.md", "adr/*.md", "docs/decisions/*.md"]
 INDEXES = ("readme.md", "index.md")
+RELATES = r"(?i)\b(supersed|amend)(e?[sd]|ing)\b"
+SEPARATE = ("Recommended to separate code from decision records and the glossary, unless this "
+            "decision was taken during the implementation of this pull request.")
+READERS = ("cat", "sed", "head", "tail", "nl", "less")
 # Written by the `agent-readiness` skill, which checks the repository and not a change.
 READINESS = "docs/agents/agent-readiness.md"
 READINESS_DAYS = 90
@@ -275,6 +280,67 @@ def spec_digest(repo, docs):
     return digests, [p for p in records(docs) if not in_a_row(p)] if digests else []
 
 
+def number(path):
+    m = re.match(r"\d+", os.path.basename(path))
+    return int(m.group()) if m else None
+
+
+def named(text, own, known, width):
+    """The record numbers a text names: `ADR 12`, a record's file name, or a number written as
+    the file names write it."""
+    return {int(m.group(2)) for m in re.finditer(
+                r"(?i)(ADRs?[\s-]*)?(?<![#\w])(\d{1,4})\b(-[a-z0-9][\w.-]*\.md)?", text)
+            if int(m.group(2)) in known and int(m.group(2)) != own
+            and (m.group(1) or m.group(3) or len(m.group(2)) == width)}
+
+
+def added_lines(diff):
+    """{path: [text, ...]}: the lines the diff adds to each file."""
+    out, path, before = {}, None, ""
+    for line in diff.splitlines():
+        if line.startswith("+++ ") and before.startswith("--- "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("+") and path:
+            out.setdefault(path, []).append(line[1:])
+        before = line
+    return out
+
+
+def spec_warnings(files, docs, digests, undigested, diff):
+    """What a script can say of a change to the glossary or the decision records. A warning is a
+    line of the report: no finding, and no part of the verdict."""
+    changed = [p for p in files if p in docs]
+    recs, out = records(changed), []
+
+    def ticked(paths):
+        return ", ".join("`%s`" % os.path.basename(p) for p in paths)
+    unnamed = [p for p in recs if p in undigested]
+    if unnamed:
+        out.append("No row of the digest names %s." % ticked(unnamed))
+    if digests and not set(digests) & set(files) and [p for p in recs if p not in unnamed]:
+        out.append("The change edits %s and leaves the digest %s untouched: check that each row "
+                   "still says what its record says." % (
+                       ticked(p for p in recs if p not in unnamed), ticked(digests)))
+    if changed and not all(any(fnmatch.fnmatch(p, g) for g in SPEC_GLOBS) for p in files):
+        out.append(SEPARATE)
+    standing = {number(p): p for p in records(docs) if number(p) is not None}
+    width = max([len(re.match(r"\d+", os.path.basename(p)).group()) for p in standing.values()],
+                default=4)
+    added, seen = added_lines(diff), set()
+    for p in recs:
+        for line in added.get(p, []):
+            words = list(re.finditer(RELATES, line))
+            for word, after in zip(words, words[1:] + [None]):
+                clause = line[word.end():after.start() if after else len(line)].split(";")[0]
+                for n in sorted(named(clause[:200], number(p), set(standing), width) - seen):
+                    seen.add(n)
+                    out.append("`%s` says \"%s\" while `%s` still stands: state the change in "
+                               "one of the two records, or remove the replaced one and keep its "
+                               "row in the index." % (os.path.basename(p), line.strip()[:120],
+                                                      os.path.basename(standing[n])))
+    return out
+
+
 def readiness(repo):
     """When the `agent-readiness` skill last checked the repository, from the record it commits."""
     m = READINESS in tracked(repo) and re.search(
@@ -399,16 +465,19 @@ def facts(repo, base, ledger):
         "path_hints": {k: v for k, v in hints.items() if v},
         "rule_topics": rule_topics(repo, files),
         "spec_docs": docs, "spec_digest": digests, "spec_undigested": undigested,
+        "spec_changed": [p for p in files if p in docs],
+        "spec_warnings": spec_warnings(files, docs, digests, undigested, diff),
         "presentation": presentation(repo, base_sha, files),
         "readiness": readiness(repo),
         "_diff": diff,
+        "_added": git(repo, "diff", "--name-only", "--diff-filter=A", base_ref + "...HEAD").split(),
     }
 
 
 def cmd_plan(a):
     f = facts(a.repo, a.base, load_ledger(a.ledger))
-    f.pop("_diff")
-    f.pop("per_file")
+    for k in ("_diff", "_added", "per_file"):
+        f.pop(k)
     json.dump(f, sys.stdout, indent=2)
     print()
 
@@ -570,9 +639,23 @@ def refused(out_dir, names):
     return lines
 
 
+def shell_reads(command, root):
+    """The files a shell command prints in full or in part: the arguments of `cat`, `sed` and
+    the like, with their globs, from the directory a `cd` before them names."""
+    cwd, out = root, []
+    for part in re.split(r"[;|&\n]+", command):
+        words = [w.strip("'\"") for w in part.split()]
+        if words[:1] == ["cd"] and len(words) > 1:
+            cwd = os.path.join(cwd, words[1])
+        elif words and words[0] in READERS:
+            out += [x for w in words[1:] for x in glob.glob(os.path.join(cwd, w))]
+    return out
+
+
 def opened(out_dir, name, root):
-    """The files a session read with `Read`, as paths in its copy of the repository: taken from
-    its tool calls, not from what it says it read. None when the calls are not on record."""
+    """The files a session read, with `Read` or with a shell command, as paths in its copy of
+    the repository: taken from its tool calls, not from what it says it read. None when the
+    calls are not on record."""
     calls, failed = {}, set()
     try:
         with open(os.path.join(out_dir, name + ".jsonl"), encoding="utf-8") as fh:
@@ -580,15 +663,18 @@ def opened(out_dir, name, root):
                 message = json.loads(line).get("message")
                 content = message.get("content") if isinstance(message, dict) else None
                 for block in content if isinstance(content, list) else []:
+                    asked = block.get("input") or {}
                     if block.get("type") == "tool_use" and block.get("name") == "Read":
-                        calls[block["id"]] = (block.get("input") or {}).get("file_path", "")
+                        calls[block["id"]] = [asked.get("file_path", "")]
+                    if block.get("type") == "tool_use" and block.get("name") == "Bash":
+                        calls[block["id"]] = shell_reads(asked.get("command", ""), root)
                     if block.get("type") == "tool_result" and block.get("is_error"):
                         failed.add(block.get("tool_use_id"))
     except (OSError, ValueError, AttributeError, KeyError):
         return None
     root = os.path.realpath(root)
     return {os.path.relpath(os.path.realpath(os.path.join(root, path)), root)
-            for call, path in calls.items() if call not in failed}
+            for call, paths in calls.items() if call not in failed for path in paths}
 
 
 def spec_reading(f, read):
@@ -599,16 +685,16 @@ def spec_reading(f, read):
         return ""
     if read is None:
         return "⚠ What `spec` read is not on record."
-    hit = [os.path.basename(p) for p in all_ if p in read]
+    hit = [os.path.basename(p) for p in all_ if p in read or p in f["_added"]]  # in the diff
     count = "%d of %d decision records%s" % (len(hit), len(all_), ": " + ", ".join(
         "`%s`" % x for x in hit) if 0 < len(hit) < len(all_) else "")
     digests = ", ".join("`%s`" % p for p in f["spec_digest"])
     if not digests:
         return ("⚠ The decision records have no digest (an index whose table has a `Rule` "
-                "column), so `spec` chose which to read from their file names. It opened %s." % count)
+                "column), so `spec` chose which to read from their file names. It read %s." % count)
     if not all(p in read for p in f["spec_digest"]):
-        return "⚠ `spec` did not open the digest %s. It opened %s." % (digests, count)
-    return "`spec` read the digest %s and opened %s." % (digests, count)
+        return "⚠ `spec` did not open the digest %s. It read %s." % (digests, count)
+    return "`spec` read the digest %s and %s." % (digests, count)
 
 
 def spec_brief(f):
@@ -619,6 +705,20 @@ def spec_brief(f):
             "name, to read in full: %s." % (
                 ", ".join(p for p in f["spec_docs"] if p in GLOSSARIES) or "none",
                 ", ".join(f["spec_digest"]), ", ".join(f["spec_undigested"]) or "none"))
+
+
+def curated(f):
+    """The glossary and the decision records this round's change adds or edits: what `curator`
+    reads. It runs when there is one, and only then; no caller chooses it."""
+    return [p for p in f["spec_changed"]
+            if p in f["scope"] and os.path.basename(p).lower() not in INDEXES]
+
+
+def docs_brief(f):
+    """What the checker is told when the change touches the glossary or a decision record: such a
+    document is checked as text, by rules of its own."""
+    docs = [p for p in f["spec_changed"] if p in f["scope"]]
+    return "\n\n%s\nDocuments: %s." % (prompt_file("checker-docs"), ", ".join(docs)) if docs else ""
 
 
 def ui_brief(f, a):
@@ -671,7 +771,7 @@ def build_jobs(a, f, issue_path, work, declined):
     ro = scratch_copy(a.repo, os.path.join(work, "tree"), f["head"], f["base"], f["base_sha"])
     ctx = common_context(f, issue_path, declined)
     jobs = []
-    for name in a.reviewers:
+    for name in a.reviewers + ["curator"] * bool(curated(f)):
         if name == "rules":
             continue
         job = {"name": name, "effort": effort, "schema": REVIEWER_SCHEMA, "cwd": ro,
@@ -683,6 +783,8 @@ def build_jobs(a, f, issue_path, work, declined):
             job["tools"] = EXEC
         if name == "spec":
             job["system"] += "\n\n" + spec_brief(f)
+        if name == "curator":
+            job["system"] += "\n\nDocuments to curate: %s." % ", ".join(curated(f))
         if name == "ui":
             job["add_dirs"] = [d for d in (a.prototype and os.path.dirname(
                 os.path.abspath(a.prototype)), a.screenshots) if d]
@@ -736,6 +838,8 @@ def render(f, colour, checked, timings, inline=None):
         ", ".join("%s %ss" % (n, s) for n, s in timings)))
     if checked.get("spec_reading"):
         out += ["", checked["spec_reading"]]
+    for warning in checked.get("spec_warnings") or []:
+        out += ["", "⚠ " + warning]
     if inline:
         out += ["", inline]
     if checked["findings"]:
@@ -1052,7 +1156,8 @@ def cmd_run(a):
                  "schema": CHECKER_SCHEMA, "tools": EXEC,
                  "cwd": scratch_copy(a.repo, os.path.join(work, "check"), f["head"], f["base"],
                                      f["base_sha"]),
-                 "system": ctx + "\n\n" + prompt_file("checker") + "\n\nThe panel's raw findings: "
+                 "system": ctx + "\n\n" + prompt_file("checker") + docs_brief(f)
+                 + "\n\nThe panel's raw findings: "
                  + os.path.join(panel, "panel.json") + "\n\nOpen findings from earlier rounds: "
                  + json.dumps([t["title"] for t in ledger.get("threads", [])
                                if t.get("outcome") != "fixed"], ensure_ascii=False),
@@ -1071,6 +1176,7 @@ def cmd_run(a):
             checked["findings"] = [x for x in checked["findings"] if x["severity"] == "blocking"]
         colour = verdict(checked, f["blocking_only"])
         checked["refused"] = refused(a.out, [n for n, _ in timings])
+        checked["spec_warnings"] = f["spec_warnings"]
         if "spec" in results:
             checked["spec_reading"] = spec_reading(f, opened(
                 a.out, "spec", next(j["cwd"] for j in jobs if j["name"] == "spec")))
@@ -1100,7 +1206,8 @@ def main():
         s.add_argument("--ledger", required=True, help="JSON ledger file the caller keeps")
     r = sub.choices["run"]
     r.add_argument("--reviewers", required=True,
-                   help="comma list; correctness, attacker and smells are always added")
+                   help="comma list; correctness, attacker and smells are always added, and curator "
+                        "when the change adds or edits the glossary or a decision record")
     r.add_argument("--model", default=os.environ.get("REVIEW_PANEL_MODEL"), required=not os.environ.get(
         "REVIEW_PANEL_MODEL"), help="reviewer model (env REVIEW_PANEL_MODEL)")
     r.add_argument("--implementer-model", help="the model that wrote the change; must differ")
