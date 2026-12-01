@@ -71,6 +71,6 @@ One pull request review per round: the verdict is its body, each finding is an i
 - 🟡 / 🔴: settle every finding, then commit, push, run `post` again without `--out` (it answers each settled thread, fixed or declined, and resolves it) and go back to step 1.
   - Fixed, by your own commit: `python3 $PANEL fixed --ledger $LEDGER --commit <sha> "<title>"`.
   - Declined: `python3 $PANEL decline --ledger $LEDGER --reason "<why, and where it was decided>" "<title>"`; reviewers re-raise a declined title only with new evidence. Reviewers never see the PR body, so a decision made after the issue was written reads as a spec deviation: decline it, citing where the decision is recorded.
-- A finding that ends in a question is the owner's decision: put the question to the owner with the finding's evidence, and change the code only after the answer.
+- A finding with a `To answer:` list is the owner's decision: put its questions to the owner with the finding's evidence, and change the code only after the answer.
 - 🔵: report the named areas to the owner and stop.
 - **Pre-existing bugs**: `easy` ones you fix in this PR with a note in the PR body; for `hard` ones propose a follow-up issue.
