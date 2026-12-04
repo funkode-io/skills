@@ -1,11 +1,11 @@
 ---
 name: review-panel
-description: Review a PR branch with a panel of isolated Claude reviewers (correctness, attacker, smells, spec, curator, security, data, UI, repo rules) run in parallel in fresh sessions, then a checker, ending in a Copilot-style verdict. Use when asked to review a PR or branch locally, replace a Copilot review, or get a PR to approval.
+description: Review a PR branch with a panel of isolated reviewers (correctness, attacker, smells, spec, curator, security, data, UI, repo rules) run in parallel in fresh sessions, then a checker, ending in a Copilot-style verdict. Use when asked to review a PR or branch locally, replace a Copilot review, or get a PR to approval.
 ---
 
 # Review panel
 
-A **panel** is a set of reviewers, each a fresh `claude -p` session that sees only the diff, the repository at HEAD and the linked issue, never the PR body or your summary. [`review-panel.py`](review-panel.py) runs them in parallel, then a **checker** that keeps only proven findings, prints the verdict line first, and posts the round as a pull request review:
+A **panel** is a set of reviewers, each a fresh session of the harness you run in (Claude Code or pi) that sees only the diff, the repository at HEAD and the linked issue, never the PR body or your summary. [`review-panel.py`](review-panel.py) runs them in parallel, then a **checker** that keeps only proven findings, prints the verdict line first, and posts the round as a pull request review:
 
 - `🟢 Approval recommended`: no findings.
 - `🟡 Changes recommended`: notes only, non-blocking.
@@ -19,7 +19,10 @@ LEDGER=$(git rev-parse --git-dir)/review-panel-<PR number>.json
 
 ## Setup (once per machine)
 
-Reviewers run on the Claude login of whoever runs the panel (`claude` must be logged in with `/login`; an API key or token in the environment is not passed on), with none of that user's settings, rules, memory, skills or MCP servers. The attacker and checker run commands in Claude Code's sandbox, which on Linux needs `bubblewrap` and `socat`; without them those two sessions refuse to start.
+Reviewers run on the harness that starts the script, read from its environment: pi from a pi session, Claude Code otherwise; `--runner claude|pi` overrides, and the report names the one that ran. They use that harness's login of whoever runs the panel, with none of that user's settings, rules, memory, skills, extensions or MCP servers.
+
+- **Claude Code**: `claude` logged in with `/login`; an API key or token in the environment is not passed on. The attacker and checker run commands in Claude Code's sandbox, which on Linux needs `bubblewrap` and `socat`; without them those two sessions refuse to start.
+- **pi**: `pi` logged in with `/login`, and [`srt`](https://github.com/anthropics/sandbox-runtime) (`npm install -g @anthropic-ai/sandbox-runtime`). pi has no sandbox, so every session's shell runs inside `srt`: nothing writable and no network for a reviewer; its clone, the toolchain caches and the package registries for the attacker and the checker. On Linux `srt` needs `bubblewrap`, `socat` and `ripgrep` (pi's own copy serves when the machine has none). Without a working `srt` no session starts. Not yet run on macOS.
 
 ## 1. Plan
 
@@ -55,7 +58,7 @@ python3 $PANEL run --repo . --ledger $LEDGER --model <reviewer model> --implemen
   --reviewers correctness,attacker,smells,spec,rules --issue <N> --out <scratch dir>
 ```
 
-The reviewer model differs from the one that wrote the change. The script picks the depth: rounds 1-2 review the whole diff at high effort; round 3 on reviews only files whose own change moved, blocking findings only. After a main merge, only files whose own change moved are reviewed, in any round. Exit 2 means a session failed: rerun, the ledger is untouched. The report names the decision records `spec` read, taken from its tool calls (every session's messages are in `<out>/<reviewer>.jsonl`). It ends with the tool calls refused to the reviewers: a session is never asked, so that list is the only sign that a reviewer could not read something.
+The reviewer model differs from the one that wrote the change; on pi it is `provider/id`, as `pi --list-models` prints it. The script picks the depth: rounds 1-2 review the whole diff at high effort; round 3 on reviews only files whose own change moved, blocking findings only. After a main merge, only files whose own change moved are reviewed, in any round. Exit 2 means a session failed: rerun, the ledger is untouched. The report names the decision records `spec` read, taken from its tool calls (every session's messages are in `<out>/<reviewer>.jsonl`; on pi its system prompt is in `<out>/<reviewer>.system.md`). It ends with the tool calls refused to the reviewers: a session is never asked, so that list is the only sign that a reviewer could not read something.
 
 ## 4. Post
 
