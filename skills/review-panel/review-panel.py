@@ -1292,7 +1292,7 @@ def model_identity(model):
     spellings, not a registry of models: the caller still names two models that differ."""
     name = re.sub(r"\[[^\]]*\]$", "", model.split("/")[-1].split(":")[0].lower())
     name = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^(?:[a-z]+\.)+", "", name)).strip("-")
-    return re.sub(r"-\d{8}$", "", re.sub(r"-v\d+$", "", name))
+    return re.sub(r"-\d{8}(?:-v\d+)?$", "", name)
 
 
 def cmd_run(a):
