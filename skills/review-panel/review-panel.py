@@ -689,12 +689,15 @@ class Pi:
         except OSError:
             pass
         if job.get("exec"):
-            fs.update(allowWrite=fs["allowWrite"] + [job["cwd"], tmp], denyWrite=[])
+            # A cache can hold a folder that is on PATH (`~/.cargo/bin`). What a build wrote there
+            # would be run by name outside the sandbox: `srt` itself, `node`, `pi`, `git`.
+            on_path = [d for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isdir(d)]
+            fs.update(allowWrite=fs["allowWrite"] + [job["cwd"], tmp], denyWrite=on_path)
         else:
             fs["denyRead"] += [os.path.expanduser("~"), "/tmp", tempfile.gettempdir()]
             fs["allowRead"] += Pi.srt_package()
             fs["denyWrite"] = ["/tmp/claude", "~/.npm/_logs", "~/.claude/debug"]
-        for key in ("denyRead", "allowRead"):
+        for key in ("denyRead", "allowRead") + ("denyWrite",) * bool(job.get("exec")):
             fs[key] = sorted({os.path.realpath(p) for p in fs[key]})
         # pi downloads a ripgrep of its own when the machine has none.
         box["ripgrep"] = {"command": shutil.which("rg") or os.path.join(Pi.login(), "bin", "rg")}
