@@ -1291,11 +1291,12 @@ def model_identity(model):
     """A model's name with what providers and harnesses add to it taken off, so that the
     spellings of one model seen so far compare equal: a provider path (`github-copilot/…`), a
     region and vendor (`us.anthropic.…`), pi's `:<thinking>`, Claude Code's `[1m]`, a release
-    date and a version after it (`…-20251101-v1`), case and punctuation. It is a list of known
-    spellings, not a registry of models: the caller still names two models that differ."""
+    date (`…-20251101`, `…-2025-08-07`) and a version after it, case and punctuation. It is a
+    list of known spellings, not a registry of models: the caller still names two models that
+    differ."""
     name = re.sub(r"\[[^\]]*\]$", "", model.split("/")[-1].split(":")[0].lower())
     name = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^(?:[a-z]+\.)+", "", name)).strip("-")
-    return re.sub(r"-\d{8}(?:-v\d+)?$", "", name)
+    return re.sub(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})(?:-v\d+)?$", "", name)
 
 
 def cmd_run(a):
