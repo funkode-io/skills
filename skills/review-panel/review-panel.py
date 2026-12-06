@@ -1285,12 +1285,14 @@ def cmd_post(a):
 
 
 def model_identity(model):
-    """What two names of one model have in common: the name without its provider
-    (`github-copilot/…`), pi's `:<thinking>`, Claude Code's `[1m]`, a release date at its end,
-    case and punctuation. `openai/GPT-5.5:high` is `gpt-5-5`, and `claude-opus-4-5-20251101`
-    and `claude-opus-4-5[1m]` are `claude-opus-4-5`."""
+    """A model's name with what providers and harnesses add to it taken off, so that the
+    spellings of one model seen so far compare equal: a provider path (`github-copilot/…`), a
+    region and vendor (`us.anthropic.…`), pi's `:<thinking>`, Claude Code's `[1m]`, a release
+    date and a version after it (`…-20251101-v1`), case and punctuation. It is a list of known
+    spellings, not a registry of models: the caller still names two models that differ."""
     name = re.sub(r"\[[^\]]*\]$", "", model.split("/")[-1].split(":")[0].lower())
-    return re.sub(r"-\d{8}$", "", re.sub(r"[^a-z0-9]+", "-", name).strip("-"))
+    name = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^(?:[a-z]+\.)+", "", name)).strip("-")
+    return re.sub(r"-\d{8}$", "", re.sub(r"-v\d+$", "", name))
 
 
 def cmd_run(a):
