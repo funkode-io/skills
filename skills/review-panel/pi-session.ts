@@ -1,8 +1,9 @@
 // The one extension a review-panel session on pi loads; review-panel.py starts pi with every
 // other extension off and names this session's file in REVIEW_PANEL_SESSION. pi has no sandbox,
 // no permission rule and no output schema, so this file gives a session the three:
-// - a file tool is refused a path inside a folder the session may not read, or above one;
 // - every shell command runs inside `srt`, which holds what it may read, write and reach;
+// - a file tool is held to the same two read lists: a path inside a closed folder, or above
+//   one, is refused unless it is inside an open one;
 // - the session's JSON schema is the parameters of `answer`, the tool that ends the session.
 import { createBashTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -11,6 +12,7 @@ import { resolve } from "node:path";
 
 export default function (pi: ExtensionAPI) {
 	const session = JSON.parse(readFileSync(process.env.REVIEW_PANEL_SESSION!, "utf8"));
+	const { denyRead, allowRead } = JSON.parse(readFileSync(session.srt, "utf8")).filesystem;
 	const cwd = process.cwd();
 	const real = (path: string) => {
 		const absolute = resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()));
@@ -31,8 +33,9 @@ export default function (pi: ExtensionAPI) {
 		const asked = (event.input as { path?: unknown }).path;
 		if (typeof asked !== "string") return undefined;
 		const path = real(asked);
-		if (session.deny.some((folder: string) => within(path, folder) || within(folder, path)))
-			return { block: true, reason: "Refused by review-panel: this session may not open " + asked };
+		const closed = denyRead.some((folder: string) => within(path, folder) || within(folder, path));
+		if (closed && !allowRead.some((folder: string) => within(path, folder)))
+			return { block: true, reason: session.refusal + ": this session may not open " + asked };
 		return undefined;
 	});
 

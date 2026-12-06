@@ -61,7 +61,7 @@ and in a `docs/agents/release.md` in the repo being released. The skill derives 
 facts and offers to write that file when it is missing. See `funkode-io/replay` for a
 worked example.
 
-`review-panel` runs its reviewers on your existing Claude Code or pi login, stripped of your settings, rules and memory, and keeps each PR's round, patch-id and declined findings in a ledger file the caller passes.
+`review-panel` runs its reviewers on your existing Claude Code or pi login, stripped of your rules, memory and skills (on pi its `settings.json` still applies), and keeps each PR's round, patch-id and declined findings in a ledger file the caller passes.
 
 `agent-readiness` records each run in a `docs/agents/agent-readiness.md` in the repository it checked: the date, the commit and every check with its status. `review-panel` reads the date and says when the check was never run or is older than 90 days.
 

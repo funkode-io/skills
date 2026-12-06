@@ -654,6 +654,9 @@ class Pi:
     and takes the answer as the arguments of a tool."""
     label = "pi"
     REFUSAL = "Refused by review-panel"  # how pi-session.ts starts the reason it gives a tool
+    # No `edit` or `write`: pi runs them outside `srt`, so they would write where the shell
+    # may not. The attacker and the checker write with the shell, inside it.
+    TOOLS = ["read", "grep", "find", "ls", "bash", "answer"]
 
     @staticmethod
     def login():
@@ -662,23 +665,51 @@ class Pi:
 
     @staticmethod
     def tools(job):
-        return (["read", "grep", "find", "ls", "bash"] + ["edit", "write"] * bool(job.get("exec"))
-                + ["answer"])
+        return Pi.TOOLS
 
     @staticmethod
     def box(a, job, tmp=""):
-        """The `srt` settings of one session's shell. A read-only reviewer's has nothing writable,
-        the folders `srt` opens by itself included, and no network."""
+        """The `srt` settings of one session; pi-session.ts holds the file tools to its two read
+        lists. No session reads the round's own folder, where the other reviewers' answers are,
+        beyond what it is given there. A read-only reviewer needs no toolchain: it reads nothing
+        else of the home folder or the temp folder either, and has no network. Nothing it writes
+        reaches the disk: `srt` puts an empty stand-in over a folder closed to reading, gone when
+        the command ends, and the folders `srt` opens for writing by itself are closed too."""
         box = sandbox(a, Pi.login(), job.get("exec"))
         box["network"]["deniedDomains"] = []
+        fs = box["filesystem"]
+        fs["denyRead"].append(a.out)
+        # Its clone, what it is handed, and the object store its clone borrows from the repository.
+        fs["allowRead"] = [job["cwd"], a.inputs] + job.get("add_dirs", [])
+        try:
+            with open(os.path.join(job["cwd"], ".git", "objects", "info", "alternates")) as fh:
+                fs["allowRead"] += fh.read().splitlines()
+        except OSError:
+            pass
         if job.get("exec"):
-            box["filesystem"].update(allowWrite=box["filesystem"]["allowWrite"] + [job["cwd"], tmp],
-                                     denyWrite=[])
+            fs.update(allowWrite=fs["allowWrite"] + [job["cwd"], tmp], denyWrite=[])
         else:
-            box["filesystem"]["denyWrite"] = ["/tmp/claude", "~/.npm/_logs", "~/.claude/debug"]
+            fs["denyRead"] += [os.path.expanduser("~"), "/tmp", tempfile.gettempdir()]
+            fs["allowRead"] += Pi.srt_package()
+            fs["denyWrite"] = ["/tmp/claude", "~/.npm/_logs", "~/.claude/debug"]
+        for key in ("denyRead", "allowRead"):
+            fs[key] = sorted({os.path.realpath(p) for p in fs[key]})
         # pi downloads a ripgrep of its own when the machine has none.
         box["ripgrep"] = {"command": shutil.which("rg") or os.path.join(Pi.login(), "bin", "rg")}
         return box
+
+    @staticmethod
+    def srt_package():
+        """Where `srt` is installed: it runs a helper of its own inside the sandbox, and a global
+        install is often under the home folder. `srt` on PATH is a link to the package's
+        `dist/cli.js` (npm) or a script that names it (pnpm)."""
+        try:
+            exe = os.path.realpath(shutil.which("srt") or "")
+            with open(exe, errors="replace") as fh:
+                named = re.search(r"cmd-shim-target=(.+)", fh.read())
+        except OSError:
+            return []
+        return [os.path.dirname(os.path.dirname(os.path.realpath(named.group(1) if named else exe)))]
 
     @staticmethod
     def unready(a):
@@ -687,7 +718,7 @@ class Pi:
             return "`pi` is not on PATH"
         path = os.path.join(a.out, "srt-check.json")
         with open(path, "w") as fh:
-            json.dump(Pi.box(a, {}), fh)
+            json.dump(Pi.box(a, {"cwd": a.inputs}), fh)
         try:
             r = subprocess.run(["srt", "--settings", path, "-c", "true"], capture_output=True,
                                text=True, timeout=60)
@@ -710,7 +741,7 @@ class Pi:
         with open(base + ".srt.json", "w") as fh:
             json.dump(Pi.box(a, job, tmp), fh)
         with open(base + ".session.json", "w") as fh:
-            json.dump({"schema": job["schema"], "deny": [Pi.login()], "srt": base + ".srt.json",
+            json.dump({"schema": job["schema"], "refusal": Pi.REFUSAL, "srt": base + ".srt.json",
                        "tmp": tmp, "system": base + ".system.md"}, fh)
         argv = ["pi", "-p", "--mode", "json", "--no-session", "--no-context-files", "--no-skills",
                 "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-themes",
@@ -721,8 +752,9 @@ class Pi:
                 "--system-prompt", job["system"],
                 "--append-system-prompt", "Give your answer by calling the `answer` tool, once, "
                 "as your last action: its parameters are the JSON schema." + (
-                    "" if job.get("exec") else "\nYour shell is for reading: every folder is "
-                    "read-only and there is no network, so a build or a test cannot run in it.")]
+                    "" if job.get("exec") else "\nYour shell is for reading: it sees your clone "
+                    "and what you are handed, keeps nothing it writes and has no network, so a "
+                    "build or a test cannot run in it.")]
         return argv, dict(clean_env("PI_CODING_AGENT_DIR"), REVIEW_PANEL_SESSION=base + ".session.json")
 
     @staticmethod
@@ -817,9 +849,10 @@ def refused(a, names):
             calls = a.runner.refused(stream_of(a, name))
         except (OSError, ValueError, AttributeError):
             continue
+        # The list is posted: the login and the home folder are named, not spelled out.
         lines += ["%s: %s %s" % (name, tool, " ".join(target.replace(
-            a.runner.login(), "<%s login>" % a.runner.label.split()[0]).split())[:160])
-            for tool, target in calls]
+            a.runner.login(), "<%s login>" % a.runner.label.split()[0]).replace(
+            os.path.expanduser("~"), "~").split())[:160]) for tool, target in calls]
     return lines
 
 
@@ -1241,7 +1274,8 @@ def cmd_post(a):
 
 
 def bare(model):
-    return re.sub(r"[^a-z0-9]+", "-", model.split("/")[-1].lower())
+    """A model's name without its provider (`github-copilot/…`) and without pi's `:<thinking>`."""
+    return re.sub(r"[^a-z0-9]+", "-", model.split("/")[-1].split(":")[0].lower())
 
 
 def cmd_run(a):
@@ -1249,7 +1283,7 @@ def cmd_run(a):
         die("--parallel must be at least 1")
     if not a.implementer_model:
         die("--implementer-model is required: the reviewer model must differ from it")
-    # One model under two names: a provider in front (`github-copilot/…`), `5.5` for `5-5`.
+    # One model under two names, `5.5` for `5-5` among them.
     if bare(a.implementer_model) == bare(a.model):
         die("reviewer model must differ from the implementer's (%s)" % a.model)
     if not a.runner:
