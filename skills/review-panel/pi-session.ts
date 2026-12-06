@@ -25,8 +25,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// pi rewrites the path it is given (`@`, `~`, `file://`) before it opens the file, and opens
-	// it only through these operations: the check is made here, on the file the path leads to.
-	const open = (path: string) => {
+	// it only through these operations.
+	const readableFile = (path: string) => {
 		const file = realpathSync(path);
 		const closed = denyRead.some((folder: string) => within(file, folder));
 		if (closed && !allowRead.some((folder: string) => within(file, folder)))
@@ -35,9 +35,9 @@ export default function (pi: ExtensionAPI) {
 	};
 	const read = createReadTool(cwd, {
 		operations: {
-			access: async (path) => void open(path),
-			readFile: (path) => readFile(open(path)),
-			detectImageMimeType: (path) => detectSupportedImageMimeTypeFromFile(open(path)),
+			access: async (path) => void readableFile(path),
+			readFile: (path) => readFile(readableFile(path)),
+			detectImageMimeType: (path) => detectSupportedImageMimeTypeFromFile(readableFile(path)),
 		},
 	});
 	pi.registerTool({ ...read, execute: (id, params, signal, onUpdate) => read.execute(id, params, signal, onUpdate) });

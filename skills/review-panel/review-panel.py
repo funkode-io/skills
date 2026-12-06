@@ -1286,10 +1286,11 @@ def cmd_post(a):
 
 def model_identity(model):
     """What two names of one model have in common: the name without its provider
-    (`github-copilot/…`), pi's `:<thinking>`, a release date at its end, case and punctuation.
-    `openai/GPT-5.5:high` is `gpt-5-5`, and `claude-opus-4-5-20251101` is `claude-opus-4-5`."""
-    name = re.sub(r"[^a-z0-9]+", "-", model.split("/")[-1].split(":")[0].lower())
-    return re.sub(r"-\d{8}$", "", name)
+    (`github-copilot/…`), pi's `:<thinking>`, Claude Code's `[1m]`, a release date at its end,
+    case and punctuation. `openai/GPT-5.5:high` is `gpt-5-5`, and `claude-opus-4-5-20251101`
+    and `claude-opus-4-5[1m]` are `claude-opus-4-5`."""
+    name = re.sub(r"\[[^\]]*\]$", "", model.split("/")[-1].split(":")[0].lower())
+    return re.sub(r"-\d{8}$", "", re.sub(r"[^a-z0-9]+", "-", name).strip("-"))
 
 
 def cmd_run(a):
