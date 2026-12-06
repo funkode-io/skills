@@ -540,6 +540,7 @@ class Claude:
     """Sessions on Claude Code: a fresh `claude -p` process each, held by its permission rules
     and, for the attacker and the checker, its sandbox."""
     label = "Claude Code"
+    started_by = "CLAUDECODE"  # set in the commands a Claude Code session runs
     READ_ONLY = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
                  "Bash(git blame:*)", "Bash(git grep:*)"]
     EXEC = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"]
@@ -654,9 +655,10 @@ class Pi:
     and takes the answer as the arguments of a tool."""
     label = "pi"
     REFUSAL = "Refused by review-panel"  # how pi-session.ts starts the reason it gives a tool
-    # No `edit` or `write`: pi runs them outside `srt`, so they would write where the shell
-    # may not. The attacker and the checker write with the shell, inside it.
-    TOOLS = ["read", "grep", "find", "ls", "bash", "answer"]
+    started_by = "PI_CODING_AGENT"  # set in the commands a pi session runs
+    # pi runs its file tools outside `srt`. pi-session.ts holds `read` to the shell's read lists;
+    # the session searches, lists and writes with the shell, inside `srt`.
+    TOOLS = ["read", "bash", "answer"]
 
     @staticmethod
     def login():
@@ -758,11 +760,22 @@ class Pi:
         return argv, dict(clean_env("PI_CODING_AGENT_DIR"), REVIEW_PANEL_SESSION=base + ".session.json")
 
     @staticmethod
+    def events(stream):
+        """The session's events. A line that is no JSON object (a warning that reached stdout) is
+        passed over: it must not cost the session its answer."""
+        for line in stream.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+    @staticmethod
     def calls(stream):
         """Every tool call on record: [tool, its arguments, the event that ended it]."""
         calls = {}
-        for line in stream.splitlines():
-            e = json.loads(line)
+        for e in Pi.events(stream):
             if e.get("type") == "tool_execution_start":
                 calls[e.get("toolCallId")] = [e.get("toolName"), e.get("args") or {}, {}]
             if e.get("type") == "tool_execution_end" and e.get("toolCallId") in calls:
@@ -774,16 +787,13 @@ class Pi:
         """(the arguments of the last `answer` call or None, the provider's error). pi exits 0
         when the provider fails: the error is in the assistant message it ends on."""
         out, err = None, ""
-        try:
-            for tool, _, end in Pi.calls(stream):
-                if tool == "answer" and end and not end.get("isError"):
-                    out = (end.get("result") or {}).get("details")
-            for line in stream.splitlines():
-                message = json.loads(line).get("message") or {}
-                if message.get("stopReason") == "error":
-                    err = str(message.get("errorMessage") or "pi reported an error").strip()
-        except (ValueError, AttributeError):
-            pass
+        for tool, _, end in Pi.calls(stream):
+            if tool == "answer" and end and not end.get("isError"):
+                out = (end.get("result") or {}).get("details")
+        for e in Pi.events(stream):
+            message = e.get("message")
+            if isinstance(message, dict) and message.get("stopReason") == "error":
+                err = str(message.get("errorMessage") or "pi reported an error").strip()
         return out, err
 
     @staticmethod
@@ -803,9 +813,10 @@ class Pi:
 
     @staticmethod
     def reads(stream):
-        """(file, None) for each `read` that worked and (None, command) for each shell command."""
-        return [(args.get("path", ""), None) if tool == "read" else (None, args.get("command", ""))
-                for tool, args, end in Pi.calls(stream)
+        """(file, None) for each `read` that worked and (None, command) for each shell command.
+        pi takes a path with `@` or `file://` in front."""
+        return [(re.sub(r"^(@|file://)", "", args.get("path", "")), None) if tool == "read"
+                else (None, args.get("command", "")) for tool, args, end in Pi.calls(stream)
                 if tool in ("read", "bash") and not end.get("isError")]
 
 
@@ -825,7 +836,7 @@ def run_session(job, a):
         stream, err = r.stdout, r.stderr if r.returncode else ""
     except subprocess.TimeoutExpired:
         stream, err = "", "timeout after %ss" % a.timeout
-    # The stream is every message of the session; its last line is the result.
+    # The stream is every message of the session; on Claude Code its last line is the result.
     with open(log + "l", "w") as fh:
         fh.write(stream)
     with open(log, "w") as fh:
@@ -851,7 +862,7 @@ def refused(a, names):
             continue
         # The list is posted: the login and the home folder are named, not spelled out.
         lines += ["%s: %s %s" % (name, tool, " ".join(target.replace(
-            a.runner.login(), "<%s login>" % a.runner.label.split()[0]).replace(
+            a.runner.login(), "<%s login>" % a.runner.label).replace(
             os.path.expanduser("~"), "~").split())[:160]) for tool, target in calls]
     return lines
 
@@ -1273,9 +1284,12 @@ def cmd_post(a):
         file=sys.stderr)
 
 
-def bare(model):
-    """A model's name without its provider (`github-copilot/…`) and without pi's `:<thinking>`."""
-    return re.sub(r"[^a-z0-9]+", "-", model.split("/")[-1].split(":")[0].lower())
+def model_identity(model):
+    """What two names of one model have in common: the name without its provider
+    (`github-copilot/…`), pi's `:<thinking>`, a release date at its end, case and punctuation.
+    `openai/GPT-5.5:high` is `gpt-5-5`, and `claude-opus-4-5-20251101` is `claude-opus-4-5`."""
+    name = re.sub(r"[^a-z0-9]+", "-", model.split("/")[-1].split(":")[0].lower())
+    return re.sub(r"-\d{8}$", "", name)
 
 
 def cmd_run(a):
@@ -1283,16 +1297,13 @@ def cmd_run(a):
         die("--parallel must be at least 1")
     if not a.implementer_model:
         die("--implementer-model is required: the reviewer model must differ from it")
-    # One model under two names, `5.5` for `5-5` among them.
-    if bare(a.implementer_model) == bare(a.model):
+    if model_identity(a.implementer_model) == model_identity(a.model):
         die("reviewer model must differ from the implementer's (%s)" % a.model)
-    if not a.runner:
-        started = [r for r, var in (("claude", "CLAUDECODE"), ("pi", "PI_CODING_AGENT"))
-                   if os.environ.get(var)]
-        if len(started) > 1:
-            die("started from both Claude Code and pi by the environment: pass --runner")
-        a.runner = (started or ["claude"])[0]
-    a.runner = RUNNERS[a.runner]
+    started = [name for name, r in RUNNERS.items() if os.environ.get(r.started_by)]
+    if len(started) > 1 and not a.runner_name:
+        die("started from both %s by the environment: pass --runner" % " and ".join(
+            RUNNERS[name].label for name in started))
+    a.runner = RUNNERS[a.runner_name or (started or ["claude"])[0]]
     if a.prototype and not os.path.isfile(a.prototype):
         die("prototype not found: %s" % a.prototype)
     chosen = [r.strip() for r in a.reviewers.split(",") if r.strip()]
@@ -1431,7 +1442,7 @@ def main():
     r.add_argument("--model", default=os.environ.get("REVIEW_PANEL_MODEL"), required=not os.environ.get(
         "REVIEW_PANEL_MODEL"), help="reviewer model (env REVIEW_PANEL_MODEL)")
     r.add_argument("--implementer-model", help="the model that wrote the change; must differ")
-    r.add_argument("--runner", choices=list(RUNNERS),
+    r.add_argument("--runner", dest="runner_name", choices=list(RUNNERS),
                    help="the harness the sessions run on (default: the one that started this "
                         "script, by its environment; else claude)")
     r.add_argument("--issue", help="linked issue number or URL; enables spec")

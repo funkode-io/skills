@@ -2,26 +2,21 @@
 // other extension off and names this session's file in REVIEW_PANEL_SESSION. pi has no sandbox,
 // no permission rule and no output schema, so this file gives a session the three:
 // - every shell command runs inside `srt`, which holds what it may read, write and reach;
-// - a file tool is held to the same two read lists: a path inside a closed folder, or above
-//   one, is refused unless it is inside an open one;
+// - `read`, the one file tool, is held to the same two read lists as the shell;
 // - the session's JSON schema is the parameters of `answer`, the tool that ends the session.
-import { createBashTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	createBashTool,
+	createReadTool,
+	detectSupportedImageMimeTypeFromFile,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { readFile } from "node:fs/promises";
 
 export default function (pi: ExtensionAPI) {
 	const session = JSON.parse(readFileSync(process.env.REVIEW_PANEL_SESSION!, "utf8"));
 	const { denyRead, allowRead } = JSON.parse(readFileSync(session.srt, "utf8")).filesystem;
 	const cwd = process.cwd();
-	const real = (path: string) => {
-		const absolute = resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()));
-		try {
-			return realpathSync(absolute);
-		} catch {
-			return absolute;
-		}
-	};
 	const within = (path: string, folder: string) => path === folder || path.startsWith(folder + "/");
 
 	// The system prompt as the model gets it, on record beside the session's stream.
@@ -29,18 +24,26 @@ export default function (pi: ExtensionAPI) {
 		writeFileSync(session.system, event.systemPrompt);
 	});
 
-	pi.on("tool_call", (event) => {
-		const asked = (event.input as { path?: unknown }).path;
-		if (typeof asked !== "string") return undefined;
-		const path = real(asked);
-		const closed = denyRead.some((folder: string) => within(path, folder) || within(folder, path));
-		if (closed && !allowRead.some((folder: string) => within(path, folder)))
-			return { block: true, reason: session.refusal + ": this session may not open " + asked };
-		return undefined;
+	// pi rewrites the path it is given (`@`, `~`, `file://`) before it opens the file, and opens
+	// it only through these operations: the check is made here, on the file the path leads to.
+	const open = (path: string) => {
+		const file = realpathSync(path);
+		const closed = denyRead.some((folder: string) => within(file, folder));
+		if (closed && !allowRead.some((folder: string) => within(file, folder)))
+			throw new Error(session.refusal + ": this session may not open " + path);
+		return file;
+	};
+	const read = createReadTool(cwd, {
+		operations: {
+			access: async (path) => void open(path),
+			readFile: (path) => readFile(open(path)),
+			detectImageMimeType: (path) => detectSupportedImageMimeTypeFromFile(open(path)),
+		},
 	});
+	pi.registerTool({ ...read, execute: (id, params, signal, onUpdate) => read.execute(id, params, signal, onUpdate) });
 
-	// Registered under the built-in's name, so it stands in for it. A command that `srt` cannot
-	// wrap fails: there is no way from here to a shell outside it.
+	// Registered under the built-in's name, as `read` is, so it stands in for it. A command that
+	// `srt` cannot wrap fails: there is no way from here to a shell outside it.
 	const bash = createBashTool(cwd, {
 		exposeSessionEnvironment: false,
 		spawnHook: ({ command, cwd, env }) => ({
