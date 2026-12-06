@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a panel of isolated Claude reviewers over a PR branch, then a checker.
+"""Run a panel of isolated reviewers over a PR branch, then a checker.
 
   review-panel.py plan    --repo DIR --ledger FILE [--base main]
   review-panel.py run     --repo DIR --ledger FILE --model M --reviewers a,b,... [options]
@@ -512,28 +512,7 @@ def scratch_copy(repo, dest, head, base, base_sha):
     return dest
 
 
-def login_dir():
-    return os.path.abspath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
-
-
-def isolated_env():
-    """The caller's Claude login and nothing else of its environment."""
-    keep = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR")
-    env = {k: os.environ[k] for k in keep if k in os.environ}
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        env["CLAUDE_CONFIG_DIR"] = login_dir()
-    env.update({
-        "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-    })
-    return env
-
-
-READ_ONLY = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
-             "Bash(git blame:*)", "Bash(git grep:*)"]
-EXEC = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"]
-# Exec sessions run Bash in Claude Code's sandbox: writes stay in the clone and toolchain caches,
-# network only to package registries, and the Claude login directory is unreadable.
+# What the attacker's and the checker's shell may write besides its clone, and reach.
 CACHES = ["~/.cargo", "~/.rustup", "~/.npm", "~/.cache", "~/go", "~/.gradle", "~/.m2",
           "~/Library/Caches"]
 REGISTRIES = ["crates.io", "index.crates.io", "static.crates.io", "static.rust-lang.org",
@@ -542,105 +521,352 @@ REGISTRIES = ["crates.io", "index.crates.io", "static.crates.io", "static.rust-l
               "objects.githubusercontent.com"]
 
 
-def session_settings(a, sandboxed):
-    """Deny the Claude login to every session's file tools; exec sessions also sandbox Bash.
-
-    Read-only sessions run their git commands unsandboxed, and `git blame --contents <file>` or a
-    command substitution in a path still reads any file: sandboxing them too is the open fix.
-    """
-    login = login_dir()
-    # A command's output above this size is saved under the login directory, where no session may
-    # read it back; 128000 is the most Claude Code returns inline.
-    settings = {"permissions": {"deny": ["Read(/%s/**)" % login, "Edit(/%s/**)" % login]},
-                "bashOutputMaxChars": 128000}
-    if sandboxed:
-        caches = [os.path.expanduser(c) for c in CACHES if os.path.isdir(os.path.expanduser(c))]
-        settings["sandbox"] = {
-            "enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True,
-            "allowUnsandboxedCommands": False,
-            "filesystem": {"denyRead": [login], "allowWrite": caches},
-            "network": {"allowedDomains": REGISTRIES + a.allow_domain}}
-    return json.dumps(settings)
+def sandbox(a, login, exec_):
+    """What a session's shell may touch, in the shape Claude Code's settings and `srt` both read:
+    the harness's login unreadable, and for the attacker and the checker (`exec_`) the toolchain
+    caches writable and the package registries reachable."""
+    caches = [os.path.expanduser(c) for c in CACHES if os.path.isdir(os.path.expanduser(c))]
+    return {"filesystem": {"denyRead": [login], "allowWrite": caches if exec_ else []},
+            "network": {"allowedDomains": REGISTRIES + a.allow_domain if exec_ else []}}
 
 
-def run_claude(job, a):
-    """One fresh `claude -p` process; returns (name, parsed JSON or None, error, seconds)."""
+def clean_env(*also):
+    """The caller's PATH, HOME and the like, and nothing else of its environment."""
+    keep = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR")
+    return {k: os.environ[k] for k in keep + also if k in os.environ}
+
+
+class Claude:
+    """Sessions on Claude Code: a fresh `claude -p` process each, held by its permission rules
+    and, for the attacker and the checker, its sandbox."""
+    label = "Claude Code"
+    started_by = "CLAUDECODE"  # set in the commands a Claude Code session runs
+    READ_ONLY = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+                 "Bash(git blame:*)", "Bash(git grep:*)"]
+    EXEC = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"]
+
+    @staticmethod
+    def login():
+        return os.path.abspath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+
+    @staticmethod
+    def tools(job):
+        return Claude.EXEC if job.get("exec") else Claude.READ_ONLY
+
+    @staticmethod
+    def unready(a):
+        return ""  # a sandboxed session refuses to start by itself (`failIfUnavailable`)
+
+    @staticmethod
+    def settings(a, exec_):
+        """Deny the Claude login to every session's file tools; exec sessions also sandbox Bash.
+
+        Read-only sessions run their git commands unsandboxed, and `git blame --contents <file>` or
+        a command substitution in a path still reads any file: sandboxing them too is the open fix.
+        """
+        login = Claude.login()
+        # A command's output above this size is saved under the login directory, where no session
+        # may read it back; 128000 is the most Claude Code returns inline.
+        settings = {"permissions": {"deny": ["Read(/%s/**)" % login, "Edit(/%s/**)" % login]},
+                    "bashOutputMaxChars": 128000}
+        if exec_:
+            settings["sandbox"] = {
+                "enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True,
+                "allowUnsandboxedCommands": False, **sandbox(a, login, True)}
+        return json.dumps(settings)
+
+    @staticmethod
+    def start(job, a):
+        """The command and the environment of one session: the caller's Claude login and nothing
+        else of its environment."""
+        tools = Claude.tools(job)
+        argv = ["claude", "-p", "--no-session-persistence", "--setting-sources", "",
+                "--strict-mcp-config", "--model", a.model, "--effort", job["effort"],
+                "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose",
+                "--tools", ",".join(sorted({t.split("(")[0] for t in tools})),
+                "--allowedTools", *tools,
+                "--json-schema", json.dumps(job["schema"]),
+                "--append-system-prompt", job["system"],
+                "--settings", Claude.settings(a, job.get("exec"))]
+        for d in [a.inputs] + job.get("add_dirs", []):
+            argv += ["--add-dir", d]
+        env = clean_env()
+        if os.environ.get("CLAUDE_CONFIG_DIR"):
+            env["CLAUDE_CONFIG_DIR"] = Claude.login()
+        env.update({"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"})
+        return argv, env
+
+    @staticmethod
+    def result(stream):
+        """The last line of the stream, where Claude Code puts the answer, an error (not logged
+        in, usage limit: it still exits 0) and the refused tool calls."""
+        try:
+            env = json.loads((stream.strip().splitlines() or [""])[-1])
+        except ValueError:
+            return {}
+        return env if isinstance(env, dict) else {}
+
+    @staticmethod
+    def answer(stream):
+        """(the answer or None, what claude said went wrong)."""
+        env = Claude.result(stream)
+        if env.get("is_error"):
+            return None, str(env.get("result") or "claude reported an error")
+        out = env.get("structured_output")
+        if out is None:
+            text = env.get("result", "")
+            blocks = re.findall(r"```(?:json)?\s*\n(.*?)\n\s*```", text, re.S)
+            for cand in reversed(blocks or [text]):
+                try:
+                    out = json.loads(cand)
+                    break
+                except ValueError:
+                    continue
+        return out, ""
+
+    @staticmethod
+    def refused(stream):
+        return [(d.get("tool_name", "?"), w.get("file_path") or w.get("command") or w.get("pattern")
+                 or "") for d in Claude.result(stream).get("permission_denials") or []
+                for w in [d.get("tool_input") or {}]]
+
+    @staticmethod
+    def reads(stream):
+        """(file, None) for each `Read` that worked and (None, command) for each shell command."""
+        calls, failed = {}, set()
+        for line in stream.splitlines():
+            message = json.loads(line).get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            for block in content if isinstance(content, list) else []:
+                asked = block.get("input") or {}
+                if block.get("type") == "tool_use" and block.get("name") == "Read":
+                    calls[block["id"]] = (asked.get("file_path", ""), None)
+                if block.get("type") == "tool_use" and block.get("name") == "Bash":
+                    calls[block["id"]] = (None, asked.get("command", ""))
+                if block.get("type") == "tool_result" and block.get("is_error"):
+                    failed.add(block.get("tool_use_id"))
+        return [c for i, c in calls.items() if i not in failed]
+
+
+class Pi:
+    """Sessions on pi: a fresh `pi -p` process each. pi has no sandbox, no permission rule and no
+    output schema, so the session loads one extension, pi-session.ts, and nothing else of the
+    user's pi: it refuses the file tools the login folder, runs every shell command inside `srt`
+    and takes the answer as the arguments of a tool."""
+    label = "pi"
+    REFUSAL = "Refused by review-panel"  # how pi-session.ts starts the reason it gives a tool
+    started_by = "PI_CODING_AGENT"  # set in the commands a pi session runs
+    # pi runs its file tools outside `srt`. pi-session.ts holds `read` to the shell's read lists;
+    # the session searches, lists and writes with the shell, inside `srt`.
+    TOOLS = ["read", "bash", "answer"]
+
+    @staticmethod
+    def login():
+        return os.path.realpath(os.environ.get("PI_CODING_AGENT_DIR")
+                                or os.path.expanduser("~/.pi/agent"))
+
+    @staticmethod
+    def tools(job):
+        return Pi.TOOLS
+
+    @staticmethod
+    def box(a, job, tmp=""):
+        """The `srt` settings of one session; pi-session.ts holds the file tools to its two read
+        lists. No session reads the round's own folder, where the other reviewers' answers are,
+        beyond what it is given there. A read-only reviewer needs no toolchain: it reads nothing
+        else of the home folder or the temp folder either, and has no network. Nothing it writes
+        reaches the disk: `srt` puts an empty stand-in over a folder closed to reading, gone when
+        the command ends, and the folders `srt` opens for writing by itself are closed too."""
+        box = sandbox(a, Pi.login(), job.get("exec"))
+        box["network"]["deniedDomains"] = []
+        fs = box["filesystem"]
+        fs["denyRead"].append(a.out)
+        # Its clone, what it is handed, and the object store its clone borrows from the repository.
+        fs["allowRead"] = [job["cwd"], a.inputs] + job.get("add_dirs", [])
+        try:
+            with open(os.path.join(job["cwd"], ".git", "objects", "info", "alternates")) as fh:
+                fs["allowRead"] += fh.read().splitlines()
+        except OSError:
+            pass
+        if job.get("exec"):
+            # A cache can hold a folder that is on PATH (`~/.cargo/bin`). What a build wrote there
+            # would be run by name outside the sandbox: `srt` itself, `node`, `pi`, `git`.
+            on_path = [d for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isdir(d)]
+            fs.update(allowWrite=fs["allowWrite"] + [job["cwd"], tmp], denyWrite=on_path)
+        else:
+            fs["denyRead"] += [os.path.expanduser("~"), "/tmp", tempfile.gettempdir()]
+            fs["allowRead"] += Pi.srt_package()
+            fs["denyWrite"] = ["/tmp/claude", "~/.npm/_logs", "~/.claude/debug"]
+        for key in ("denyRead", "allowRead") + ("denyWrite",) * bool(job.get("exec")):
+            fs[key] = sorted({os.path.realpath(p) for p in fs[key]})
+        # pi downloads a ripgrep of its own when the machine has none.
+        box["ripgrep"] = {"command": shutil.which("rg") or os.path.join(Pi.login(), "bin", "rg")}
+        return box
+
+    @staticmethod
+    def srt_package():
+        """Where `srt` is installed: it runs a helper of its own inside the sandbox, and a global
+        install is often under the home folder. `srt` on PATH is a link to the package's
+        `dist/cli.js` (npm) or a script that names it (pnpm)."""
+        try:
+            exe = os.path.realpath(shutil.which("srt") or "")
+            with open(exe, errors="replace") as fh:
+                named = re.search(r"cmd-shim-target=(.+)", fh.read())
+        except OSError:
+            return []
+        return [os.path.dirname(os.path.dirname(os.path.realpath(named.group(1) if named else exe)))]
+
+    @staticmethod
+    def unready(a):
+        """Why no session may start: a shell command that cannot run inside `srt` does not run."""
+        if not shutil.which("pi"):
+            return "`pi` is not on PATH"
+        path = os.path.join(a.out, "srt-check.json")
+        with open(path, "w") as fh:
+            json.dump(Pi.box(a, {"cwd": a.inputs}), fh)
+        try:
+            r = subprocess.run(["srt", "--settings", path, "-c", "true"], capture_output=True,
+                               text=True, timeout=60)
+            said = "" if r.returncode == 0 else (r.stderr or r.stdout).strip()[-400:] or "it failed"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            said = str(e)
+        return said and (
+            "the pi runner runs every shell command inside `srt`, which does not work here: %s\n"
+            "Install it with `npm install -g @anthropic-ai/sandbox-runtime`; on Linux it needs "
+            "bubblewrap, socat and ripgrep." % said)
+
+    @staticmethod
+    def start(job, a):
+        """The command and the environment of one session: the caller's pi login and nothing else
+        of its environment or its pi configuration."""
+        base = os.path.join(a.out, job["name"])
+        tmp = job["cwd"] + "-tmp"
+        if job.get("exec"):
+            os.makedirs(tmp, exist_ok=True)
+        with open(base + ".srt.json", "w") as fh:
+            json.dump(Pi.box(a, job, tmp), fh)
+        with open(base + ".session.json", "w") as fh:
+            json.dump({"schema": job["schema"], "refusal": Pi.REFUSAL, "srt": base + ".srt.json",
+                       "tmp": tmp, "system": base + ".system.md"}, fh)
+        argv = ["pi", "-p", "--mode", "json", "--no-session", "--no-context-files", "--no-skills",
+                "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-themes",
+                "--no-approve", "--offline", "--extension", os.path.join(HERE, "pi-session.ts"),
+                "--tools", ",".join(Pi.tools(job)), "--model", a.model, "--thinking", job["effort"],
+                # Both: a SYSTEM.md of the user's stands in for the one, an APPEND_SYSTEM.md for
+                # the other, when the flag is not given.
+                "--system-prompt", job["system"],
+                "--append-system-prompt", "Give your answer by calling the `answer` tool, once, "
+                "as your last action: its parameters are the JSON schema." + (
+                    "" if job.get("exec") else "\nYour shell is for reading: it sees your clone "
+                    "and what you are handed, keeps nothing it writes and has no network, so a "
+                    "build or a test cannot run in it.")]
+        return argv, dict(clean_env("PI_CODING_AGENT_DIR"), REVIEW_PANEL_SESSION=base + ".session.json")
+
+    @staticmethod
+    def events(stream):
+        """The session's events. A line that is no JSON object (a warning that reached stdout) is
+        passed over: it must not cost the session its answer."""
+        for line in stream.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+    @staticmethod
+    def calls(stream):
+        """Every tool call on record: [tool, its arguments, the event that ended it]."""
+        calls = {}
+        for e in Pi.events(stream):
+            if e.get("type") == "tool_execution_start":
+                calls[e.get("toolCallId")] = [e.get("toolName"), e.get("args") or {}, {}]
+            if e.get("type") == "tool_execution_end" and e.get("toolCallId") in calls:
+                calls[e["toolCallId"]][2] = e
+        return list(calls.values())
+
+    @staticmethod
+    def answer(stream):
+        """(the arguments of the last `answer` call or None, the provider's error). pi exits 0
+        when the provider fails: the error is in the assistant message it ends on."""
+        out, err = None, ""
+        for tool, _, end in Pi.calls(stream):
+            if tool == "answer" and end and not end.get("isError"):
+                out = (end.get("result") or {}).get("details")
+        for e in Pi.events(stream):
+            message = e.get("message")
+            if isinstance(message, dict) and message.get("stopReason") == "error":
+                err = str(message.get("errorMessage") or "pi reported an error").strip()
+        return out, err
+
+    @staticmethod
+    def refused(stream):
+        """The calls the extension refused, and the shell commands that name the login folder:
+        the sandbox shows it empty, so whatever such a command wanted from it, it did not get."""
+        out = []
+        for tool, args, end in Pi.calls(stream):
+            command = re.sub(r"~(?=/)|\$\{?HOME\}?", os.path.expanduser("~"),
+                             args.get("command") or "")
+            said = ((end.get("result") or {}).get("content") or [{}])[0].get("text") or ""
+            if said.startswith(Pi.REFUSAL):
+                out.append((tool, args.get("path") or ""))
+            elif Pi.login() in command:
+                out.append((tool, command))
+        return out
+
+    @staticmethod
+    def reads(stream):
+        """(file, None) for each `read` that worked and (None, command) for each shell command.
+        pi takes a path with `@` or `file://` in front."""
+        return [(re.sub(r"^(@|file://)", "", args.get("path", "")), None) if tool == "read"
+                else (None, args.get("command", "")) for tool, args, end in Pi.calls(stream)
+                if tool in ("read", "bash") and not end.get("isError")]
+
+
+RUNNERS = {"claude": Claude, "pi": Pi}
+
+
+def run_session(job, a):
+    """One fresh session of the runner; returns (name, parsed JSON or None, error, seconds)."""
     name = job["name"]
-    tools = job.get("tools", READ_ONLY)
-    argv = ["claude", "-p", "--no-session-persistence", "--setting-sources", "",
-            "--strict-mcp-config", "--model", a.model, "--effort", job["effort"],
-            "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose",
-            "--tools", ",".join(sorted({t.split("(")[0] for t in tools})),
-            "--allowedTools", *tools,
-            "--json-schema", json.dumps(job["schema"]),
-            "--append-system-prompt", job["system"],
-            "--settings", session_settings(a, tools is EXEC)]
-    for d in [a.inputs] + job.get("add_dirs", []):
-        argv += ["--add-dir", d]
+    argv, env = a.runner.start(job, a)
     log = os.path.join(a.out, name + ".json")
     start = time.time()
     try:
         # The prompt goes on stdin: a positional after variadic --add-dir would be read as a dir.
-        r = subprocess.run(argv, cwd=job["cwd"], env=isolated_env(), input=job["prompt"],
+        r = subprocess.run(argv, cwd=job["cwd"], env=env, input=job["prompt"],
                            capture_output=True, text=True, timeout=a.timeout)
         stream, err = r.stdout, r.stderr if r.returncode else ""
     except subprocess.TimeoutExpired:
         stream, err = "", "timeout after %ss" % a.timeout
-    # The stream is every message of the session; its last line is the result.
+    # The stream is every message of the session; on Claude Code its last line is the result.
     with open(log + "l", "w") as fh:
         fh.write(stream)
-    raw = (stream.strip().splitlines() or [""])[-1]
     with open(log, "w") as fh:
-        fh.write(raw or err)
-    return name, parse(raw), err or failure(raw), round(time.time() - start)
+        fh.write((stream.strip().splitlines() or [""])[-1] or err)
+    out, failure = a.runner.answer(stream)
+    return (name, out if isinstance(out, dict) and "findings" in out else None, err or failure,
+            round(time.time() - start))
 
 
-def failure(raw):
-    """What claude said went wrong (not logged in, usage limit) when it exits 0 with an error."""
-    try:
-        env = json.loads(raw)
-    except (ValueError, TypeError):
-        return ""
-    if not (isinstance(env, dict) and env.get("is_error")):
-        return ""
-    return str(env.get("result") or "claude reported an error")
+def stream_of(a, name):
+    with open(os.path.join(a.out, name + ".jsonl"), encoding="utf-8") as fh:
+        return fh.read()
 
 
-def parse(raw):
-    try:
-        env = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    if isinstance(env, dict) and env.get("is_error"):
-        return None
-    out = env.get("structured_output") if isinstance(env, dict) else None
-    if out is None and isinstance(env, dict):
-        text = env.get("result", "")
-        blocks = re.findall(r"```(?:json)?\s*\n(.*?)\n\s*```", text, re.S)
-        for cand in reversed(blocks or [text]):
-            try:
-                out = json.loads(cand)
-                break
-            except ValueError:
-                continue
-    return out if isinstance(out, dict) and "findings" in out else None
-
-
-def refused(out_dir, names):
-    """Tool calls the sessions were refused, read from each session's raw output. A session is
+def refused(a, names):
+    """Tool calls the sessions were refused, read from each session's stream. A session is
     never asked: it gets an error and goes on, so without this list a refused read is invisible."""
     lines = []
     for name in names:
         try:
-            with open(os.path.join(out_dir, name + ".json"), encoding="utf-8") as fh:
-                denials = json.load(fh).get("permission_denials") or []
+            calls = a.runner.refused(stream_of(a, name))
         except (OSError, ValueError, AttributeError):
             continue
-        for d in denials:
-            what = d.get("tool_input") or {}
-            target = what.get("file_path") or what.get("command") or what.get("pattern") or ""
-            lines.append("%s: %s %s" % (name, d.get("tool_name", "?"), " ".join(
-                target.replace(login_dir(), "<Claude login>").split())[:160]))
+        # The list is posted: the login and the home folder are named, not spelled out.
+        lines += ["%s: %s %s" % (name, tool, " ".join(target.replace(
+            a.runner.login(), "<%s login>" % a.runner.label).replace(
+            os.path.expanduser("~"), "~").split())[:160]) for tool, target in calls]
     return lines
 
 
@@ -657,29 +883,18 @@ def shell_reads(command, root):
     return out
 
 
-def opened(out_dir, name, root):
-    """The files a session read, with `Read` or with a shell command, as paths in its copy of
-    the repository: taken from its tool calls, not from what it says it read. None when the
+def opened(a, name, root):
+    """The files a session read, with its read tool or with a shell command, as paths in its copy
+    of the repository: taken from its tool calls, not from what it says it read. None when the
     calls are not on record."""
-    calls, failed = {}, set()
     try:
-        with open(os.path.join(out_dir, name + ".jsonl"), encoding="utf-8") as fh:
-            for line in fh:
-                message = json.loads(line).get("message")
-                content = message.get("content") if isinstance(message, dict) else None
-                for block in content if isinstance(content, list) else []:
-                    asked = block.get("input") or {}
-                    if block.get("type") == "tool_use" and block.get("name") == "Read":
-                        calls[block["id"]] = [asked.get("file_path", "")]
-                    if block.get("type") == "tool_use" and block.get("name") == "Bash":
-                        calls[block["id"]] = shell_reads(asked.get("command", ""), root)
-                    if block.get("type") == "tool_result" and block.get("is_error"):
-                        failed.add(block.get("tool_use_id"))
+        calls = a.runner.reads(stream_of(a, name))
     except (OSError, ValueError, AttributeError, KeyError):
         return None
+    paths = [p for path, command in calls
+             for p in ([path] if command is None else shell_reads(command, root))]
     root = os.path.realpath(root)
-    return {os.path.relpath(os.path.realpath(os.path.join(root, path)), root)
-            for call, paths in calls.items() if call not in failed for path in paths}
+    return {os.path.relpath(os.path.realpath(os.path.join(root, path)), root) for path in paths}
 
 
 def spec_reading(f, read):
@@ -785,7 +1000,7 @@ def build_jobs(a, f, issue_path, work, declined):
         if name == "attacker":
             job["cwd"] = scratch_copy(a.repo, os.path.join(work, "attack"), f["head"], f["base"],
                                       f["base_sha"])
-            job["tools"] = EXEC
+            job["exec"] = True
         if name == "spec":
             job["system"] += "\n\n" + spec_brief(f)
         if name == "curator":
@@ -838,8 +1053,9 @@ def render(f, colour, checked, timings, inline=None):
     """The round as Markdown. `inline` (a summary line) marks a review body: its findings are the
     ones no inline comment could carry."""
     out = ["### " + VERDICTS[colour], ""]
-    out.append("Round %d · %s · patch-id %s · reviewers: %s" % (
+    out.append("Round %d · %s · patch-id %s · reviewers%s: %s" % (
         f["round"], f["head"][:12], f["patch_id"][:12],
+        " on " + f["runner"] if f.get("runner") else "",
         ", ".join("%s %ss" % (n, s) for n, s in timings)))
     if checked.get("spec_reading"):
         out += ["", checked["spec_reading"]]
@@ -1071,13 +1287,30 @@ def cmd_post(a):
         file=sys.stderr)
 
 
+def model_identity(model):
+    """A model's name with what providers and harnesses add to it taken off, so that the
+    spellings of one model seen so far compare equal: a provider path (`github-copilot/…`), a
+    region and vendor (`us.anthropic.…`), pi's `:<thinking>`, Claude Code's `[1m]`, a release
+    date (`…-20251101`, `…-2025-08-07`) and a version after it, case and punctuation. It is a
+    list of known spellings, not a registry of models: the caller still names two models that
+    differ."""
+    name = re.sub(r"\[[^\]]*\]$", "", model.split("/")[-1].split(":")[0].lower())
+    name = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^(?:[a-z]+\.)+", "", name)).strip("-")
+    return re.sub(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})(?:-v\d+)?$", "", name)
+
+
 def cmd_run(a):
     if a.parallel < 1:
         die("--parallel must be at least 1")
     if not a.implementer_model:
         die("--implementer-model is required: the reviewer model must differ from it")
-    if a.implementer_model == a.model:
+    if model_identity(a.implementer_model) == model_identity(a.model):
         die("reviewer model must differ from the implementer's (%s)" % a.model)
+    started = [name for name, r in RUNNERS.items() if os.environ.get(r.started_by)]
+    if len(started) > 1 and not a.runner_name:
+        die("started from both %s by the environment: pass --runner" % " and ".join(
+            RUNNERS[name].label for name in started))
+    a.runner = RUNNERS[a.runner_name or (started or ["claude"])[0]]
     if a.prototype and not os.path.isfile(a.prototype):
         die("prototype not found: %s" % a.prototype)
     chosen = [r.strip() for r in a.reviewers.split(",") if r.strip()]
@@ -1132,12 +1365,15 @@ def cmd_run(a):
         if a.dry_run:
             for j in jobs:
                 print("%s: cwd=%s effort=%s tools=%s prompt=%r" % (
-                    j["name"], j["cwd"], j["effort"], ",".join(j.get("tools", READ_ONLY)),
+                    j["name"], j["cwd"], j["effort"], ",".join(a.runner.tools(j)),
                     j["prompt"]))
             return 0
+        unready = a.runner.unready(a)
+        if unready:
+            die(unready)
         results, timings, failed = {}, [], []
         with concurrent.futures.ThreadPoolExecutor(max_workers=a.parallel) as pool:
-            for name, out, err, secs in pool.map(lambda j: run_claude(j, a), jobs):
+            for name, out, err, secs in pool.map(lambda j: run_session(j, a), jobs):
                 timings.append((name, secs))
                 if out is None:
                     failed.append("%s (%s)" % (name, (err or "unparseable output").strip()[:200]))
@@ -1153,7 +1389,7 @@ def cmd_run(a):
             json.dump(results, fh, indent=2, ensure_ascii=False)
         ctx = common_context(f, issue_path, ledger.get("declined", []))
         check = {"name": "checker", "effort": "high" if f["round"] <= 2 else "medium",
-                 "schema": CHECKER_SCHEMA, "tools": EXEC,
+                 "schema": CHECKER_SCHEMA, "exec": True,
                  "cwd": scratch_copy(a.repo, os.path.join(work, "check"), f["head"], f["base"],
                                      f["base_sha"]),
                  "system": ctx + "\n\n" + prompt_file("checker") + docs_brief(f)
@@ -1164,7 +1400,7 @@ def cmd_run(a):
                  "add_dirs": [panel],
                  "prompt": "Check the panel's findings as your brief says and answer in the JSON "
                            "schema."}
-        name, checked, err, secs = run_claude(check, a)
+        name, checked, err, secs = run_session(check, a)
         timings.append((name, secs))
         if checked is None:
             print("### ⚠ Panel incomplete\n\nNo verdict; ledger untouched. Checker failed: %s. Raw "
@@ -1175,17 +1411,19 @@ def cmd_run(a):
         if f["blocking_only"]:
             checked["findings"] = [x for x in checked["findings"] if x["severity"] == "blocking"]
         colour = verdict(checked, f["blocking_only"])
-        checked["refused"] = refused(a.out, [n for n, _ in timings])
+        f["runner"] = a.runner.label
+        checked["refused"] = refused(a, [n for n, _ in timings])
         checked["spec_warnings"] = f["spec_warnings"]
         if "spec" in results:
             checked["spec_reading"] = spec_reading(f, opened(
-                a.out, "spec", next(j["cwd"] for j in jobs if j["name"] == "spec")))
+                a, "spec", next(j["cwd"] for j in jobs if j["name"] == "spec")))
         report = render(f, colour, checked, timings)
         with open(os.path.join(a.out, "report.md"), "w") as fh:
             fh.write(report + "\n")
         with open(os.path.join(a.out, "findings.json"), "w") as fh:  # what `post` publishes
             json.dump({"round": f["round"], "head": f["head"], "patch_id": f["patch_id"],
-                       "verdict": colour, "timings": timings, "checked": checked}, fh, indent=2,
+                       "verdict": colour, "runner": f["runner"], "timings": timings,
+                       "checked": checked}, fh, indent=2,
                       ensure_ascii=False)
         print(report)
         ledger.update({"round": f["round"], "patch_id": f["patch_id"], "head": f["head"],
@@ -1211,6 +1449,9 @@ def main():
     r.add_argument("--model", default=os.environ.get("REVIEW_PANEL_MODEL"), required=not os.environ.get(
         "REVIEW_PANEL_MODEL"), help="reviewer model (env REVIEW_PANEL_MODEL)")
     r.add_argument("--implementer-model", help="the model that wrote the change; must differ")
+    r.add_argument("--runner", dest="runner_name", choices=list(RUNNERS),
+                   help="the harness the sessions run on (default: the one that started this "
+                        "script, by its environment; else claude)")
     r.add_argument("--issue", help="linked issue number or URL; enables spec")
     r.add_argument("--issue-repo", help="owner/repo when --issue is a bare number of another repo")
     r.add_argument("--topics", nargs="*", default=[],

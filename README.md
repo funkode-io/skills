@@ -6,7 +6,7 @@ Agent skills I wrote, kept in one place so any agent can install them.
 | --- | --- |
 | [`address-pr-review`](skills/address-pr-review) | Take a PR from "has open feedback and/or is behind upstream" to "all threads addressed and resolved, branch in sync" — without rewriting history. Interactive: you approve the plan. |
 | [`spar-with-copilot`](skills/spar-with-copilot) | Unattended agent-to-agent loop: address Copilot's review comments round after round until it recommends approval, judging every finding against the PR's original intent so the PR doesn't drift. |
-| [`review-panel`](skills/review-panel) | Local PR review by a panel of isolated Claude reviewers (correctness, attacker, smells, spec, curator, security, data, UI, repo rules) in parallel fresh sessions, then a checker that keeps only proven findings; ends in a Copilot-style verdict, posted as a pull request review with one inline comment per finding and one-click suggestions. |
+| [`review-panel`](skills/review-panel) | Local PR review by a panel of isolated reviewers, on Claude Code or pi (correctness, attacker, smells, spec, curator, security, data, UI, repo rules) in parallel fresh sessions, then a checker that keeps only proven findings; ends in a Copilot-style verdict, posted as a pull request review with one inline comment per finding and one-click suggestions. |
 | [`implement-frontier`](skills/implement-frontier) | Start every issue of a spec that can be implemented now, and decide which blocked issues may start stacked on their blocker's branch. |
 | [`delegate-frontier`](skills/delegate-frontier) | Open a draft PR for every unblocked ticket of a spec and hand each to GitHub Copilot. |
 | [`stack-on-pr`](skills/stack-on-pr) | Same, but for the tickets a still-open PR unblocks — stacked on that PR's branch. |
@@ -61,7 +61,7 @@ and in a `docs/agents/release.md` in the repo being released. The skill derives 
 facts and offers to write that file when it is missing. See `funkode-io/replay` for a
 worked example.
 
-`review-panel` runs its reviewers on your existing Claude login, stripped of your settings, rules and memory, and keeps each PR's round, patch-id and declined findings in a ledger file the caller passes.
+`review-panel` runs its reviewers on your existing Claude Code or pi login, stripped of your rules, memory and skills (on pi its `settings.json` still applies), and keeps each PR's round, patch-id and declined findings in a ledger file the caller passes.
 
 `agent-readiness` records each run in a `docs/agents/agent-readiness.md` in the repository it checked: the date, the commit and every check with its status. `review-panel` reads the date and says when the check was never run or is older than 90 days.
 
@@ -109,7 +109,7 @@ skills/
   implement-frontier/SKILL.md
   stack-on-pr/SKILL.md
   spar-with-copilot/SKILL.md
-  review-panel/SKILL.md, review-panel.py, reviewers/*.md
+  review-panel/SKILL.md, review-panel.py, pi-session.ts, reviewers/*.md
   agent-readiness/SKILL.md, agent-readiness.py
   compact-adrs/SKILL.md, compact-adrs.py
 skills.json                 my global skill set
