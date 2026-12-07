@@ -34,7 +34,7 @@ Reviewers run on the harness that starts the script, read from its environment: 
 - `readiness.stale: true`: the `agent-readiness` skill has never checked this repository (`checked: null`) or not for 90 days. It finds what a tool or a recorded decision can settle for every change (a missing lint, a property-testing tool, a digest), which no reviewer here looks for. Tell the user and recommend running it; the panel runs either way.
 - `rule_topics` holds the rule topics that get a session, each with the files it has not judged as they are: all its files when it never ran or one of its rule files changed, else those whose change moved since the round it last ran in. A topic follows this record and not the round's scope. `rule_topics_unmoved` names the topics with nothing to judge. Only a posted round counts as run.
 - `unanswered`: posted findings of earlier rounds that are neither fixed nor declined. Each one counts in the verdict of every round until it is answered: a blocking one keeps it red, any other keeps it from green. Settle them first (step 5).
-- `skip: true`: the PR's own change (its patch-id) is unchanged since the last round, for example after a main merge that touched none of its lines. Report `last_verdict` and stop; once every finding of a 🟡 or 🔴 round is fixed or declined it is 🟢, or 🔵 when that round named areas for the owner.
+- `skip: true`: the PR's own change (its patch-id) is unchanged since the last round, for example after a main merge that touched none of its lines. Report `standing_verdict` and stop; once every finding of a 🟡 or 🔴 round is fixed or declined it is 🟢, or 🔵 when that round named areas for the owner.
 - `round` above 5: stop and ask the user whether to continue.
 
 ## 2. Choose the reviewers

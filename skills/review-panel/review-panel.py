@@ -285,6 +285,16 @@ def topic_basis(repo, topics, per_file):
                         "rules": {r: at_head.get(r) for r in t["rules"]}} for t in topics}
 
 
+def standing_verdict(ledger):
+    """The verdict on the change the last round reviewed: that round's own, until the last of
+    its posted findings is fixed or declined. Then nothing is open but the areas it named for
+    the owner."""
+    answered = ledger.get("posted") == ledger.get("round") and not unanswered(ledger)
+    if ledger.get("verdict") in ("red", "yellow") and answered:
+        return "blue" if ledger.get("attention") else "green"
+    return ledger.get("verdict")
+
+
 def posted_judgements(ledger):
     """Per rule topic, what its judgement rested on in the round it last ran in. A round counts
     once it is posted: that is when its findings reach the ledger, and so the later verdicts."""
@@ -524,11 +534,6 @@ def facts(repo, base, ledger, force=False):
     judged = {} if forced else posted_judgements(ledger)
     topics = [{**t, "files": files_to_judge(t, basis[t["name"]], judged.get(t["name"]))}
               for t in matched]
-    # The last round's verdict stands while its change does, until its last finding is answered:
-    # then nothing is open but the areas it named for the owner.
-    answered = (ledger.get("verdict") in ("red", "yellow") and not unanswered(ledger)
-                and ledger.get("posted") == ledger.get("round"))
-    settled = "blue" if ledger.get("attention") else "green"
     docs = spec_docs(repo)
     digests, undigested = spec_digest(repo, docs)
     return {
@@ -537,7 +542,7 @@ def facts(repo, base, ledger, force=False):
         "only_merges_since_last": only_merges, "round": nxt, "scope": scope,
         "blocking_only": nxt >= 3,
         "skip": bool(ledger.get("patch_id")) and ledger["patch_id"] == pid,
-        "last_verdict": settled if answered else ledger.get("verdict"),
+        "standing_verdict": standing_verdict(ledger),
         "last_round": ledger.get("round", 0),
         "path_hints": {k: v for k, v in hints.items() if v},
         "rule_topics": [t for t in topics if t["files"]],
@@ -1355,6 +1360,10 @@ def cmd_post(a):
                 del t["say"]
             threads += new
             if rnd:
+                # A round passed over can no longer be posted: what its topics judged is void.
+                ledger["judged"] = {
+                    name: then for name, then in ledger.get("judged", {}).items()
+                    if not ledger.get("posted", 0) < then["round"] < rnd["round"]}
                 ledger["posted"] = rnd["round"]
             save_ledger(a.ledger, ledger)
             print(done.get("html_url", ""))
@@ -1422,7 +1431,7 @@ def cmd_run(a):
     if "spec" in chosen and not (a.issue or f["spec_docs"]):
         die("spec needs --issue (the linked issue) or a glossary or decision record in the repo")
     if f["skip"] and not a.force:
-        print("### " + VERDICTS.get(f["last_verdict"], "🔵 Needs a closer look"))
+        print("### " + VERDICTS.get(f["standing_verdict"], "🔵 Needs a closer look"))
         print("\nNo re-review: the PR's own change (patch-id %s) is unchanged since round %d."
               % (f["patch_id"][:12], ledger["round"]))
         return 0
