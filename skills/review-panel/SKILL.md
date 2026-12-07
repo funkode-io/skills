@@ -32,8 +32,8 @@ Reviewers run on the harness that starts the script, read from its environment: 
 - `spec_changed` lists the glossary and decision records the change adds or edits. `spec_warnings` is what the script can say of them with no reviewer: a record no row of the digest names, a record edited while the digest is left as it was, records changed together with code, and a record that says it supersedes or amends one that still stands. The report prints them under the verdict; they are no part of it. Tell the user.
 - `presentation` lists the changed files that hold what a user sees: markup, style and template files by path, and Rust files by the changed lines that fall inside the macro a UI crate writes markup in (`rsx!`, `html!`, `view!`). In a repository that depends on such a crate, a change elsewhere in a `.rs` file does not count.
 - `readiness.stale: true`: the `agent-readiness` skill has never checked this repository (`checked: null`) or not for 90 days. It finds what a tool or a recorded decision can settle for every change (a missing lint, a property-testing tool, a digest), which no reviewer here looks for. Tell the user and recommend running it; the panel runs either way.
-- `rule_topics_unmoved`: from round 2 a rule topic gets a session only when a file it matched moved since the last round, or one of its rule files changed. The others are named here and in the report.
-- `unanswered`: findings of earlier rounds that are neither fixed nor declined. Each one counts in this round's verdict as if a reviewer had reported it again: settle them first (step 5).
+- `rule_topics_unmoved`: once a rule topic has run, it gets a session again only when a file it matched moved since the round it last ran in, or one of its rule files changed. The others are named here and in the report.
+- `unanswered`: findings of earlier rounds that are neither fixed nor declined. Each one counts in the verdict of every round until it is answered: a blocking one keeps it red, any other keeps it from green; a pre-existing bug is listed and does not count. Settle them first (step 5).
 - `skip: true`: the PR's own change (its patch-id) is unchanged since the last round, for example after a main merge that touched none of its lines. Report `last_verdict` and stop.
 - `round` above 5: stop and ask the user whether to continue.
 
@@ -73,7 +73,7 @@ One pull request review per round: the verdict is its body, each finding is an i
 ## 5. Act on the verdict
 
 - 🟢: done.
-- 🟡 / 🔴: settle every finding, then commit, push, run `post` again without `--out` (it answers each settled thread, fixed or declined, and resolves it) and go back to step 1. A finding you leave unanswered is listed as still open and keeps the verdict from turning green, whichever reviewers run.
+- 🟡 / 🔴: settle every finding, then commit, push, run `post` again without `--out` (it answers each settled thread, fixed or declined, and resolves it) and go back to step 1. A finding you leave unanswered is listed as still open and keeps the verdict from turning green, whichever reviewers run: only `fixed` or `decline` clears it.
   - Fixed, by your own commit: `python3 $PANEL fixed --ledger $LEDGER --commit <sha> "<title>"`.
   - Declined: `python3 $PANEL decline --ledger $LEDGER --reason "<why, and where it was decided>" "<title>"`; reviewers re-raise a declined title only with new evidence. Reviewers never see the PR body, so a decision made after the issue was written reads as a spec deviation: decline it, citing where the decision is recorded.
 - A finding with a `To answer:` list is the owner's decision: put its questions to the owner with the finding's evidence, and change the code only after the answer.
