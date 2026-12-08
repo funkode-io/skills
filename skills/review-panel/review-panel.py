@@ -15,6 +15,7 @@ Exit codes: 0 verdict printed or posted, 2 panel incomplete or review refused (l
 untouched), 3 round limit, 1 usage or setup error.
 """
 import argparse
+import collections
 import concurrent.futures
 import datetime
 import fnmatch
@@ -31,7 +32,19 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPTS = os.path.join(HERE, "reviewers")
 ALWAYS = ["correctness", "attacker", "smells"]
-OPTIONAL = ["spec", "security", "data", "ui", "rules"]
+# The reviewers the caller chooses. What in a change points to each one: the phrase the report
+# says it with, and its count from the run's arguments and the plan's facts.
+Pointer = collections.namedtuple("Pointer", "phrase count")
+PATH_HINT = "changed files matching its path hint: %d"
+OPTIONAL = {
+    "spec": Pointer("linked issue and spec documents: %d",
+                    lambda a, f: bool(a.issue) + len(f["spec_docs"])),
+    "security": Pointer(PATH_HINT, lambda a, f: len(f["path_hints"].get("security", []))),
+    "data": Pointer(PATH_HINT, lambda a, f: len(f["path_hints"].get("data", []))),
+    "ui": Pointer("presentation files changed: %d", lambda a, f: len(f["presentation"])),
+    "rules": Pointer("rule topics with a file in scope: %d",
+                     lambda a, f: sum(bool(t["files"]) for t in topics_in_scope(f))),
+}
 MAX_ROUND = 5
 VERDICTS = {
     "red": "🔴 Changes required",
@@ -129,7 +142,9 @@ def die(msg, code=1):
 
 
 def git(repo, *args, stdin=None):
-    r = subprocess.run(["git", "-C", repo, *args], input=stdin, capture_output=True, text=True)
+    args = ("-c", "core.quotepath=off") + args  # a non-ASCII file name is printed as it is
+    r = subprocess.run(["git", "-C", repo, *args], input=stdin, capture_output=True, text=True,
+                       errors="backslashreplace")  # bytes that are not UTF-8 do not stop a round
     if r.returncode != 0:
         die("git %s: %s" % (" ".join(args), r.stderr.strip()))
     return r.stdout
@@ -247,7 +262,40 @@ def rule_topics(repo, files):
             if hit:
                 topics.append({"topic": name[:-len(".instructions.md")] if name.endswith(
                     ".instructions.md") else name[:-3], "rules": [rel], "files": hit})
-    return [t for t in topics if t["rules"]]
+    return name_topics([t for t in topics if t["rules"]], set())
+
+
+def name_topics(topics, taken):
+    """Each topic gets the name of its session, unique among `taken` and one another."""
+    for t in topics:
+        slug = "rules-" + re.sub(r"[^a-z0-9-]+", "-", t["topic"].lower())
+        t["name"], n = slug, 2
+        while t["name"] in taken:
+            t["name"], n = "%s-%d" % (slug, n), n + 1
+        taken.add(t["name"])
+    return topics
+
+
+def topics_in_scope(f):
+    """The rule topics the change matched, each with its files in this round's scope."""
+    return [{**t, "files": [x for x in t["files"] if x in f["scope"]]} for t in f["rule_topics"]]
+
+
+def standing_verdict(ledger):
+    """The verdict on the change the last round reviewed: that round's own, until the last of
+    its posted findings is fixed or declined. Then nothing is open but the areas it named for
+    the owner."""
+    answered = ledger.get("posted") == ledger.get("round") and not unanswered(ledger)
+    if ledger.get("verdict") in ("red", "yellow") and answered:
+        return "blue" if ledger.get("attention") else "green"
+    return ledger.get("verdict")
+
+
+def unanswered(ledger):
+    """The findings of earlier rounds that are neither fixed nor declined. A pre-existing bug is
+    not one: it never counted in a verdict."""
+    return [t for t in ledger.get("threads", [])
+            if not t.get("outcome") and t.get("kind") != "preexisting"]
 
 
 _TRACKED = {}
@@ -462,13 +510,15 @@ def facts(repo, base, ledger):
     digests, undigested = spec_digest(repo, docs)
     return {
         "base": base, "base_sha": base_sha, "head": head, "patch_id": pid,
-        "files": files, "per_file": per_file, "changed_since_last": changed,
+        "files": files, "_per_file": per_file, "changed_since_last": changed,
         "only_merges_since_last": only_merges, "round": nxt, "scope": scope,
         "blocking_only": nxt >= 3,
         "skip": bool(ledger.get("patch_id")) and ledger["patch_id"] == pid,
-        "last_verdict": ledger.get("verdict"), "last_round": ledger.get("round", 0),
+        "standing_verdict": standing_verdict(ledger),
+        "last_round": ledger.get("round", 0),
         "path_hints": {k: v for k, v in hints.items() if v},
         "rule_topics": rule_topics(repo, files),
+        "unanswered": [t["title"] for t in unanswered(ledger)],
         "spec_docs": docs, "spec_digest": digests, "spec_undigested": undigested,
         "spec_changed": [p for p in files if p in docs],
         "spec_warnings": spec_warnings(files, docs, digests, undigested, diff),
@@ -481,9 +531,7 @@ def facts(repo, base, ledger):
 
 def cmd_plan(a):
     f = facts(a.repo, a.base, load_ledger(a.ledger))
-    for k in ("_diff", "_added", "per_file"):
-        f.pop(k)
-    json.dump(f, sys.stdout, indent=2)
+    json.dump({k: v for k, v in f.items() if not k.startswith("_")}, sys.stdout, indent=2)
     print()
 
 
@@ -994,7 +1042,8 @@ def build_jobs(a, f, issue_path, work, declined):
     for name in a.reviewers + ["curator"] * bool(curated(f)):
         if name == "rules":
             continue
-        job = {"name": name, "effort": effort, "schema": REVIEWER_SCHEMA, "cwd": ro,
+        job = {"name": name, "reviewer": name, "effort": effort, "schema": REVIEWER_SCHEMA,
+               "cwd": ro,
                "system": ctx + "\n\n" + prompt_file(name),
                "prompt": "Review the change as your brief says and answer in the JSON schema."}
         if name == "attacker":
@@ -1010,33 +1059,48 @@ def build_jobs(a, f, issue_path, work, declined):
                 os.path.abspath(a.prototype)), a.screenshots) if d]
             job["system"] += "\n\n" + ui_brief(f, a)
         jobs.append(job)
-    seen = set()
     if "rules" in a.reviewers:
-        topics = f["rule_topics"] + [{"topic": os.path.basename(t), "rules": [t],
-                                      "files": f["scope"]} for t in a.topics]
-        for t in topics:
-            in_scope = [x for x in t["files"] if x in f["scope"]]
-            if not in_scope:
-                continue
-            slug = "rules-" + re.sub(r"[^a-z0-9-]+", "-", t["topic"].lower())
-            name, n = slug, 2
-            while name in seen:
-                name, n = "%s-%d" % (slug, n), n + 1
-            seen.add(name)
+        extra = name_topics([{"topic": os.path.basename(t), "rules": [t], "files": f["scope"]}
+                             for t in a.topics], {t["name"] for t in f["rule_topics"]})
+        for t in [t for t in topics_in_scope(f) if t["files"]] + extra:
             jobs.append({
-                "name": name,
+                "name": t["name"], "reviewer": "rules",
                 "effort": effort, "schema": REVIEWER_SCHEMA, "cwd": ro,
                 "system": ctx + "\n\n" + prompt_file("rules") + "\n\nYour topic: %s.\nRule files: "
                 "%s.\nChanged files this topic covers: %s." % (
-                    t["topic"], ", ".join(t["rules"]), ", ".join(in_scope)),
+                    t["topic"], ", ".join(t["rules"]), ", ".join(t["files"])),
                 "prompt": "Check the change against your rule files and answer in the JSON schema."})
     return jobs
 
 
+def not_run(a, f, ledger):
+    """Every reviewer of the panel with no session this round, each with the fact that says why:
+    a reader of the report sees a reviewer that is missing, and what pointed to it. Those that
+    ran before or that the change points to come first."""
+    last, pointed, plain = ledger.get("ran", {}), [], []
+    for r in OPTIONAL:
+        if r not in a.reviewers:
+            n = OPTIONAL[r].count(a, f)
+            why = "ran in round %d, not chosen in this one" % last[r] if r in last else "not chosen"
+            (pointed if n or r in last else plain).append(
+                "`%s` (%s)" % (r, why + ("; " + OPTIONAL[r].phrase % n) * bool(n)))
+    if "rules" in a.reviewers:
+        plain += ["`%s` (none of its files in this round's scope)" % t["name"]
+                  for t in topics_in_scope(f) if not t["files"]]
+        if not (f["rule_topics"] or a.topics):
+            plain.append("`rules` (no rule file covers the change)")
+    if not curated(f):
+        plain.append("`curator` (no glossary or decision record in this round's scope)")
+    return pointed + plain
+
+
 def verdict(checked, blocking_only):
-    if any(x["severity"] == "blocking" for x in checked["findings"]):
+    """A finding of an earlier round that nobody answered counts in every round, a note too:
+    round 3 on drops new notes so that a review ends, not the answer a posted one is owed."""
+    carried = checked.get("carried", [])
+    if any(x["severity"] == "blocking" for x in checked["findings"] + carried):
         return "red"
-    if not blocking_only and checked["findings"]:
+    if carried or (not blocking_only and checked["findings"]):
         return "yellow"
     if checked["attention"]:
         return "blue"
@@ -1057,6 +1121,8 @@ def render(f, colour, checked, timings, inline=None):
         f["round"], f["head"][:12], f["patch_id"][:12],
         " on " + f["runner"] if f.get("runner") else "",
         ", ".join("%s %ss" % (n, s) for n, s in timings)))
+    if checked.get("not_run"):
+        out += ["", "Not run: " + "; ".join(checked["not_run"])]
     if checked.get("spec_reading"):
         out += ["", checked["spec_reading"]]
     for warning in checked.get("spec_warnings") or []:
@@ -1067,6 +1133,11 @@ def render(f, colour, checked, timings, inline=None):
         out += ["", "#### Findings outside the diff" if inline else "#### Findings"]
     for x in checked["findings"]:
         out += ["", brief(x, where=True)]
+    if checked.get("carried"):
+        out += ["", "#### Still open from earlier rounds", ""] + [
+            "- **%s** (%s, round %d): neither fixed nor declined" % (
+                x["title"], x["severity"] or "severity not recorded", x["round"])
+            for x in checked["carried"]]
     if checked["preexisting"]:
         out += ["", "#### Pre-existing bugs (not this PR's change)"]
     for x in checked["preexisting"]:
@@ -1207,17 +1278,20 @@ def cmd_post(a):
         checked, comments, rest = rnd["checked"], [], {"findings": [], "preexisting": []}
         for kind in ("findings", "preexisting"):
             for x in checked[kind]:
-                open_ = [t for t in threads if t["title"] == x.get("same_as") and t.get("comment")
-                         and t.get("outcome") != "fixed"]
+                same = [t for t in threads if t["title"] == x.get("same_as")
+                        and t.get("outcome") != "fixed"]
+                open_ = [t for t in same if t.get("comment")]
+                thread = {"title": x["title"], "round": rnd["round"], "kind": kind,
+                          "severity": x.get("severity")}
                 if open_:  # the earlier round's thread carries it: reply there, no new thread
-                    open_[-1].update(title=x["title"], round=rnd["round"], outcome=None, say="\n\n".join(
-                        filter(None, [open_[-1].get("say"), "Still open in round %d." % rnd["round"],
-                                      brief(x)])))
+                    open_[-1].update(thread, outcome=None, say="\n\n".join(filter(None, [
+                        open_[-1].get("say"), "Still open in round %d." % rnd["round"], brief(x)])))
                     continue
+                for t in same:  # it had no comment to continue in: the new thread replaces it
+                    threads.remove(t)
                 at = anchor(x, files)
                 mark = "<!-- review-panel %d.%d -->" % (rnd["round"], len(new))
-                new.append({"title": x["title"], "round": rnd["round"], "comment": None,
-                            "mark": mark if at else None})
+                new.append({**thread, "comment": None, "mark": mark if at else None})
                 if not at:
                     rest[kind].append(x)
                     continue
@@ -1314,7 +1388,7 @@ def cmd_run(a):
     if a.prototype and not os.path.isfile(a.prototype):
         die("prototype not found: %s" % a.prototype)
     chosen = [r.strip() for r in a.reviewers.split(",") if r.strip()]
-    unknown = [r for r in chosen if r not in ALWAYS + OPTIONAL]
+    unknown = [r for r in chosen if r not in ALWAYS + list(OPTIONAL)]
     if unknown:
         die("unknown reviewers: %s" % ", ".join(unknown))
     a.reviewers = ALWAYS + [r for r in OPTIONAL if r in chosen]
@@ -1323,7 +1397,7 @@ def cmd_run(a):
     if "spec" in chosen and not (a.issue or f["spec_docs"]):
         die("spec needs --issue (the linked issue) or a glossary or decision record in the repo")
     if f["skip"] and not a.force:
-        print("### " + VERDICTS.get(ledger.get("verdict"), "🔵 Needs a closer look"))
+        print("### " + VERDICTS.get(f["standing_verdict"], "🔵 Needs a closer look"))
         print("\nNo re-review: the PR's own change (patch-id %s) is unchanged since round %d."
               % (f["patch_id"][:12], ledger["round"]))
         return 0
@@ -1367,6 +1441,9 @@ def cmd_run(a):
                 print("%s: cwd=%s effort=%s tools=%s prompt=%r" % (
                     j["name"], j["cwd"], j["effort"], ",".join(a.runner.tools(j)),
                     j["prompt"]))
+            missing = not_run(a, f, ledger)
+            if missing:
+                print("Not run: " + "; ".join(missing))
             return 0
         unready = a.runner.unready(a)
         if unready:
@@ -1410,8 +1487,12 @@ def cmd_run(a):
             checked.setdefault(k, [])
         if f["blocking_only"]:
             checked["findings"] = [x for x in checked["findings"] if x["severity"] == "blocking"]
+        again = {x.get("same_as") for x in checked["findings"]}
+        checked["carried"] = [{k: t.get(k) for k in ("title", "round", "severity")}
+                              for t in unanswered(ledger) if t["title"] not in again]
         colour = verdict(checked, f["blocking_only"])
         f["runner"] = a.runner.label
+        checked["not_run"] = not_run(a, f, ledger)
         checked["refused"] = refused(a, [n for n, _ in timings])
         checked["spec_warnings"] = f["spec_warnings"]
         if "spec" in results:
@@ -1426,8 +1507,11 @@ def cmd_run(a):
                        "checked": checked}, fh, indent=2,
                       ensure_ascii=False)
         print(report)
-        ledger.update({"round": f["round"], "patch_id": f["patch_id"], "head": f["head"],
-                       "base_sha": f["base_sha"], "files": f["per_file"], "verdict": colour})
+        n = f["round"]
+        ledger.update({"round": n, "patch_id": f["patch_id"], "head": f["head"],
+                       "base_sha": f["base_sha"], "files": f["_per_file"], "verdict": colour,
+                       "attention": len(checked["attention"]),
+                       "ran": {**ledger.get("ran", {}), **{j["reviewer"]: n for j in jobs}}})
         save_ledger(a.ledger, ledger)
         return 0
     finally:
