@@ -142,8 +142,9 @@ def die(msg, code=1):
 
 
 def git(repo, *args, stdin=None):
-    args = ("-c", "core.quotepath=off") + args  # a file name is printed as it is, not escaped
-    r = subprocess.run(["git", "-C", repo, *args], input=stdin, capture_output=True, text=True)
+    args = ("-c", "core.quotepath=off") + args  # a non-ASCII file name is printed as it is
+    r = subprocess.run(["git", "-C", repo, *args], input=stdin, capture_output=True, text=True,
+                       errors="backslashreplace")  # bytes that are not UTF-8 do not stop a round
     if r.returncode != 0:
         die("git %s: %s" % (" ".join(args), r.stderr.strip()))
     return r.stdout
@@ -524,14 +525,14 @@ def facts(repo, base, ledger, force=False):
     # Scope: rounds 1-2 review the whole diff; 3+ or a pure main-merge only the files whose own
     # change moved since the last reviewed round. A forced round on a change in which no file
     # moved reviews all of it again.
-    forced = force and not changed
-    scope = files if forced or (nxt <= 2 and not only_merges) else changed
+    review_all_again = force and not changed
+    scope = files if review_all_again or (nxt <= 2 and not only_merges) else changed
     hints = {k: [f for f in files if re.search(rx, f, re.I)] for k, rx in HINTS.items()}
     # A rule topic judges fixed rules against its files, so it follows its own record and not
-    # the round's scope; a forced round judges everything again.
+    # the round's scope. When all of the change is reviewed again, no record counts.
     matched = rule_topics(repo, files)
     basis = topic_basis(repo, matched, per_file)
-    judged = {} if forced else posted_judgements(ledger)
+    judged = {} if review_all_again else posted_judgements(ledger)
     topics = [{**t, "files": files_to_judge(t, basis[t["name"]], judged.get(t["name"]))}
               for t in matched]
     docs = spec_docs(repo)
@@ -1473,7 +1474,9 @@ def cmd_run(a):
                 print("%s: cwd=%s effort=%s tools=%s prompt=%r" % (
                     j["name"], j["cwd"], j["effort"], ",".join(a.runner.tools(j)),
                     j["prompt"]))
-            print("Not run: " + "; ".join(not_run(a, f, ledger)))
+            missing = not_run(a, f, ledger)
+            if missing:
+                print("Not run: " + "; ".join(missing))
             return 0
         unready = a.runner.unready(a)
         if unready:
