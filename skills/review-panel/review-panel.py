@@ -42,8 +42,8 @@ OPTIONAL = {
     "security": Pointer(PATH_HINT, lambda a, f: len(f["path_hints"].get("security", []))),
     "data": Pointer(PATH_HINT, lambda a, f: len(f["path_hints"].get("data", []))),
     "ui": Pointer("presentation files changed: %d", lambda a, f: len(f["presentation"])),
-    "rules": Pointer("rule topics with something to judge: %d",
-                     lambda a, f: len(f["rule_topics"])),
+    "rules": Pointer("rule topics with a file in scope: %d",
+                     lambda a, f: sum(bool(t["files"]) for t in topics_in_scope(f))),
 }
 MAX_ROUND = 5
 VERDICTS = {
@@ -276,14 +276,9 @@ def name_topics(topics, taken):
     return topics
 
 
-def topic_basis(repo, topics, per_file):
-    """Per rule topic, what its judgement rests on: the change in each file it matched, and its
-    rule files as the sessions read them, at HEAD."""
-    paths = sorted({r for t in topics for r in t["rules"]})
-    listed = git(repo, "ls-tree", "-z", "HEAD", "--", *paths).split("\0") if paths else []
-    at_head = {x.split("\t")[1]: x.split()[2] for x in listed if x}
-    return {t["name"]: {"files": {x: per_file[x] for x in t["files"]},
-                        "rules": {r: at_head.get(r) for r in t["rules"]}} for t in topics}
+def topics_in_scope(f):
+    """The rule topics the change matched, each with its files in this round's scope."""
+    return [{**t, "files": [x for x in t["files"] if x in f["scope"]]} for t in f["rule_topics"]]
 
 
 def standing_verdict(ledger):
@@ -294,21 +289,6 @@ def standing_verdict(ledger):
     if ledger.get("verdict") in ("red", "yellow") and answered:
         return "blue" if ledger.get("attention") else "green"
     return ledger.get("verdict")
-
-
-def posted_judgements(ledger):
-    """Per rule topic, what its judgement rested on in the round it last ran in. A round counts
-    once it is posted: that is when its findings reach the ledger, and so the later verdicts."""
-    return {name: then for name, then in ledger.get("judged", {}).items()
-            if then["round"] <= ledger.get("posted", 0)}
-
-
-def files_to_judge(topic, now, then):
-    """The files of a rule topic that it has not judged as they are: all of them when it never
-    ran or one of its rule files changed since it did, else those whose change differs."""
-    if not then or now["rules"] != then["rules"]:
-        return topic["files"]
-    return [x for x in topic["files"] if now["files"][x] != then["files"].get(x)]
 
 
 def unanswered(ledger):
@@ -503,7 +483,7 @@ def tracked(repo):
     return _TRACKED[repo]
 
 
-def facts(repo, base, ledger, force=False):
+def facts(repo, base, ledger):
     git(repo, "fetch", "-q", "origin", base)
     base_ref = "origin/" + base
     base_sha = git(repo, "merge-base", base_ref, "HEAD").strip()
@@ -523,18 +503,9 @@ def facts(repo, base, ledger, force=False):
         only_merges = r.returncode == 0 and not r.stdout.split()
     nxt = ledger.get("round", 0) + 1
     # Scope: rounds 1-2 review the whole diff; 3+ or a pure main-merge only the files whose own
-    # change moved since the last reviewed round. A forced round on a change in which no file
-    # moved reviews all of it again.
-    review_all_again = force and not changed
-    scope = files if review_all_again or (nxt <= 2 and not only_merges) else changed
+    # change moved since the last reviewed round.
+    scope = files if nxt <= 2 and not only_merges else changed
     hints = {k: [f for f in files if re.search(rx, f, re.I)] for k, rx in HINTS.items()}
-    # A rule topic judges fixed rules against its files, so it follows its own record and not
-    # the round's scope. When all of the change is reviewed again, no record counts.
-    matched = rule_topics(repo, files)
-    basis = topic_basis(repo, matched, per_file)
-    judged = {} if review_all_again else posted_judgements(ledger)
-    topics = [{**t, "files": files_to_judge(t, basis[t["name"]], judged.get(t["name"]))}
-              for t in matched]
     docs = spec_docs(repo)
     digests, undigested = spec_digest(repo, docs)
     return {
@@ -546,17 +517,14 @@ def facts(repo, base, ledger, force=False):
         "standing_verdict": standing_verdict(ledger),
         "last_round": ledger.get("round", 0),
         "path_hints": {k: v for k, v in hints.items() if v},
-        "rule_topics": [t for t in topics if t["files"]],
-        "rule_topics_unmoved": {
-            t["name"]: "nothing it judges changed since round %d" % judged[t["name"]]["round"]
-            for t in topics if not t["files"]},
+        "rule_topics": rule_topics(repo, files),
         "unanswered": [t["title"] for t in unanswered(ledger)],
         "spec_docs": docs, "spec_digest": digests, "spec_undigested": undigested,
         "spec_changed": [p for p in files if p in docs],
         "spec_warnings": spec_warnings(files, docs, digests, undigested, diff),
         "presentation": presentation(repo, base_sha, files),
         "readiness": readiness(repo),
-        "_diff": diff, "_rule_matches": matched, "_basis": basis,
+        "_diff": diff,
         "_added": git(repo, "diff", "--name-only", "--diff-filter=A", base_ref + "...HEAD").split(),
     }
 
@@ -1026,7 +994,7 @@ def ui_brief(f, a):
     approved prototype when there is one."""
     shown = [x for x in f["presentation"] if x["file"] in f["scope"]]
     names = {x["file"] for x in shown}
-    rules = sorted({r for t in f["_rule_matches"] if names & set(t["files"]) for r in t["rules"]})
+    rules = sorted({r for t in f["rule_topics"] if names & set(t["files"]) for r in t["rules"]})
     lines = ["Presentation code the change touches: %s." % ("; ".join(
         x["file"] + (" (changed lines inside %s: %s)" % (x["by"], x["lines"] or "removals only")
                      if "lines" in x else "") for x in shown)
@@ -1093,13 +1061,12 @@ def build_jobs(a, f, issue_path, work, declined):
         jobs.append(job)
     if "rules" in a.reviewers:
         extra = name_topics([{"topic": os.path.basename(t), "rules": [t], "files": f["scope"]}
-                             for t in a.topics], {t["name"] for t in f["_rule_matches"]})
-        for t in f["rule_topics"] + extra:
+                             for t in a.topics], {t["name"] for t in f["rule_topics"]})
+        for t in [t for t in topics_in_scope(f) if t["files"]] + extra:
             jobs.append({
-                "name": t["name"], "reviewer": "rules", "files": t["files"],
+                "name": t["name"], "reviewer": "rules",
                 "effort": effort, "schema": REVIEWER_SCHEMA, "cwd": ro,
-                "system": common_context({**f, "scope": t["files"]}, issue_path, declined)
-                + "\n\n" + prompt_file("rules") + "\n\nYour topic: %s.\nRule files: "
+                "system": ctx + "\n\n" + prompt_file("rules") + "\n\nYour topic: %s.\nRule files: "
                 "%s.\nChanged files this topic covers: %s." % (
                     t["topic"], ", ".join(t["rules"]), ", ".join(t["files"])),
                 "prompt": "Check the change against your rule files and answer in the JSON schema."})
@@ -1110,16 +1077,18 @@ def not_run(a, f, ledger):
     """Every reviewer of the panel with no session this round, each with the fact that says why:
     a reader of the report sees a reviewer that is missing, and what pointed to it. Those that
     ran before or that the change points to come first."""
-    last, idle, pointed, plain = ledger.get("ran", {}), f["rule_topics_unmoved"], [], []
+    last, pointed, plain = ledger.get("ran", {}), [], []
     for r in OPTIONAL:
         if r not in a.reviewers:
             n = OPTIONAL[r].count(a, f)
             why = "ran in round %d, not chosen in this one" % last[r] if r in last else "not chosen"
             (pointed if n or r in last else plain).append(
                 "`%s` (%s)" % (r, why + ("; " + OPTIONAL[r].phrase % n) * bool(n)))
-    pointed += ["`%s` (%s)" % x for x in idle.items()]
-    if "rules" in a.reviewers and not (f["rule_topics"] or a.topics or idle):
-        plain.append("`rules` (no rule file covers the change)")
+    if "rules" in a.reviewers:
+        plain += ["`%s` (none of its files in this round's scope)" % t["name"]
+                  for t in topics_in_scope(f) if not t["files"]]
+        if not (f["rule_topics"] or a.topics):
+            plain.append("`rules` (no rule file covers the change)")
     if not curated(f):
         plain.append("`curator` (no glossary or decision record in this round's scope)")
     return pointed + plain
@@ -1361,10 +1330,6 @@ def cmd_post(a):
                 del t["say"]
             threads += new
             if rnd:
-                # A round passed over can no longer be posted: what its topics judged is void.
-                ledger["judged"] = {
-                    name: then for name, then in ledger.get("judged", {}).items()
-                    if not ledger.get("posted", 0) < then["round"] < rnd["round"]}
                 ledger["posted"] = rnd["round"]
             save_ledger(a.ledger, ledger)
             print(done.get("html_url", ""))
@@ -1428,7 +1393,7 @@ def cmd_run(a):
         die("unknown reviewers: %s" % ", ".join(unknown))
     a.reviewers = ALWAYS + [r for r in OPTIONAL if r in chosen]
     ledger = load_ledger(a.ledger)
-    f = facts(a.repo, a.base, ledger, a.force)
+    f = facts(a.repo, a.base, ledger)
     if "spec" in chosen and not (a.issue or f["spec_docs"]):
         die("spec needs --issue (the linked issue) or a glossary or decision record in the repo")
     if f["skip"] and not a.force:
@@ -1440,6 +1405,8 @@ def cmd_run(a):
         print("### 🔵 Needs a closer look\n\nRound %d done without convergence; the owner decides "
               "whether to continue (rerun with --force)." % MAX_ROUND)
         return 3
+    if not f["scope"] and a.force:
+        f["scope"] = f["files"]
     if not f["scope"]:
         die("nothing in scope: no file's own change moved since round %d" % ledger["round"])
     a.out = os.path.abspath(a.out or tempfile.mkdtemp(prefix="review-panel-"))
@@ -1497,9 +1464,7 @@ def cmd_run(a):
         os.makedirs(panel, exist_ok=True)
         with open(os.path.join(panel, "panel.json"), "w") as fh:
             json.dump(results, fh, indent=2, ensure_ascii=False)
-        judged = set(f["scope"]).union(*(j.get("files", []) for j in jobs))
-        ctx = common_context({**f, "scope": [x for x in f["files"] if x in judged]}, issue_path,
-                             ledger.get("declined", []))
+        ctx = common_context(f, issue_path, ledger.get("declined", []))
         check = {"name": "checker", "effort": "high" if f["round"] <= 2 else "medium",
                  "schema": CHECKER_SCHEMA, "exec": True,
                  "cwd": scratch_copy(a.repo, os.path.join(work, "check"), f["head"], f["base"],
@@ -1546,10 +1511,7 @@ def cmd_run(a):
         ledger.update({"round": n, "patch_id": f["patch_id"], "head": f["head"],
                        "base_sha": f["base_sha"], "files": f["_per_file"], "verdict": colour,
                        "attention": len(checked["attention"]),
-                       "ran": {**ledger.get("ran", {}), **{j["reviewer"]: n for j in jobs}},
-                       "judged": {**ledger.get("judged", {}), **{
-                           j["name"]: {"round": n, **f["_basis"][j["name"]]}
-                           for j in jobs if j["name"] in f["_basis"]}}})
+                       "ran": {**ledger.get("ran", {}), **{j["reviewer"]: n for j in jobs}}})
         save_ledger(a.ledger, ledger)
         return 0
     finally:
