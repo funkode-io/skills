@@ -533,7 +533,7 @@ def check_warm_worktree(repo, hook_files):
         change = "mkdir -p %s && cp %s %s && chmod +x %s" % (
             os.path.dirname(hook), shlex.quote(SEEDING_HOOK), hook, hook)
         if hook_files and not folder:
-            runs = ("%s: run it at post-checkout with git's first argument; core.hooksPath stays "
+            runs = ("%s: run it at post-checkout with git's three arguments; core.hooksPath stays "
                     "unset, or that tool's hooks stop running" % hook_files[0])
         elif folder and os.path.basename(folder) == ".husky":
             runs = "husky, once installed"

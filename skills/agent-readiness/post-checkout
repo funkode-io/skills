@@ -1,5 +1,11 @@
 #!/bin/sh
 previous_head=${1-}
+branch_or_file_checkout=${3-}
+
+# `git restore` and `git checkout <tree> -- <file>` run this hook with a third argument of 0.
+only_files_were_checked_out() {
+  [ "$branch_or_file_checkout" = 0 ]
+}
 
 there_was_no_previous_head() {
   case $previous_head in
@@ -7,8 +13,12 @@ there_was_no_previous_head() {
   esac
 }
 
+git_common_dir() {
+  git rev-parse --path-format=absolute --git-common-dir
+}
+
 in_a_linked_worktree() {
-  [ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" ]
+  [ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git_common_dir)" ]
 }
 
 # Leaving an unborn branch (`git switch --orphan`) also has no previous HEAD; only it records a switch.
@@ -20,9 +30,12 @@ head_arrived_by_a_branch_switch() {
 }
 
 a_worktree_is_being_created() {
-  there_was_no_previous_head && in_a_linked_worktree && ! head_arrived_by_a_branch_switch
+  ! only_files_were_checked_out && there_was_no_previous_head && in_a_linked_worktree &&
+    ! head_arrived_by_a_branch_switch
 }
 
+# -H: a `target` that is a symlink is copied as the directory it points to, so the worktree never
+# shares the primary checkout's.
 copy_on_write_keeping_modification_times() {
   case $(uname -s) in
     Darwin) cp -cRHp "$1" "$2" ;;
@@ -33,21 +46,23 @@ copy_on_write_keeping_modification_times() {
 # Cargo takes an artifact as fresh when no source is newer than it, and a build that ran in the
 # primary checkout during the copy is newer than the sources git has just written here.
 make_tracked_files_newer_than_every_copied_artifact() {
-  (cd "$1" && git ls-files -z | xargs -0 touch -ch) 2>/dev/null
+  (cd "$1" && git ls-files -z | xargs -0 -r touch -ch --) 2>/dev/null || return 1
+  # Git recorded the earlier times: until refreshed, `git diff-index` would report every file.
+  git -C "$1" update-index -q --refresh >/dev/null 2>&1
+  return 0
 }
 
 seed_target_of_new_worktree_from_primary_checkout() {
   new_worktree=$(git rev-parse --show-toplevel) || return 0
-  git_common_dir=$(git rev-parse --path-format=absolute --git-common-dir) || return 0
-  primary_checkout=$(dirname "$git_common_dir")
+  common_dir=$(git_common_dir) || return 0
+  primary_checkout=$(dirname "$common_dir")
   [ -d "$primary_checkout/target" ] || return 0
-  [ ! -e "$new_worktree/target" ] || return 0
-  if copy_on_write_keeping_modification_times "$primary_checkout/target" "$new_worktree/target" 2>/dev/null; then
-    make_tracked_files_newer_than_every_copied_artifact "$new_worktree"
-  else
-    rm -rf "$new_worktree/target"
-    echo "post-checkout: could not copy $primary_checkout/target, so this worktree starts without one" >&2
-  fi
+  [ ! -e "$new_worktree/target" ] && [ ! -L "$new_worktree/target" ] || return 0
+  copy_on_write_keeping_modification_times "$primary_checkout/target" "$new_worktree/target" 2>/dev/null &&
+    make_tracked_files_newer_than_every_copied_artifact "$new_worktree" &&
+    return 0
+  rm -rf "$new_worktree/target"
+  echo "post-checkout: could not seed target/ from $primary_checkout/target, so this worktree starts without one" >&2
 }
 
 if a_worktree_is_being_created; then
