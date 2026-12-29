@@ -23,7 +23,7 @@ in_a_linked_worktree() {
 
 # Leaving an unborn branch (`git switch --orphan`) also has no previous HEAD; only it records a switch.
 head_arrived_by_a_branch_switch() {
-  case $(git reflog -1 --format=%gs 2>/dev/null) in
+  case $(git reflog -1 --no-show-signature --format=%gs 2>/dev/null) in
     'checkout: moving from '*) return 0 ;;
   esac
   return 1
@@ -34,22 +34,22 @@ a_worktree_is_being_created() {
     ! head_arrived_by_a_branch_switch
 }
 
-# -H: a `target` that is a symlink is copied as the directory it points to, so the worktree never
-# shares the primary checkout's.
-copy_on_write_keeping_modification_times() {
+copy_on_write_following_symlinks_and_keeping_modification_times() {
   case $(uname -s) in
-    Darwin) cp -cRHp "$1" "$2" ;;
-    *) cp -RHp --reflink=auto "$1" "$2" ;;
+    Darwin) cp -cRLp "$1" "$2" ;;
+    *) cp -RLp --reflink=auto "$1" "$2" ;;
   esac
 }
 
 # Cargo takes an artifact as fresh when no source is newer than it, and a build that ran in the
 # primary checkout during the copy is newer than the sources git has just written here.
 make_tracked_files_newer_than_every_copied_artifact() {
-  (cd "$1" && git ls-files -z | xargs -0 -r touch -ch --) 2>/dev/null || return 1
-  # Git recorded the earlier times: until refreshed, `git diff-index` would report every file.
+  (cd "$1" && git ls-files >/dev/null && git ls-files -z | xargs -0 -r touch -ch --)
+}
+
+# Git recorded the earlier times: until refreshed, `git diff-index` would report every file.
+record_the_new_times_in_the_index() {
   git -C "$1" update-index -q --refresh >/dev/null 2>&1
-  return 0
 }
 
 seed_target_of_new_worktree_from_primary_checkout() {
@@ -58,10 +58,16 @@ seed_target_of_new_worktree_from_primary_checkout() {
   primary_checkout=$(dirname "$common_dir")
   [ -d "$primary_checkout/target" ] || return 0
   [ ! -e "$new_worktree/target" ] && [ ! -L "$new_worktree/target" ] || return 0
-  copy_on_write_keeping_modification_times "$primary_checkout/target" "$new_worktree/target" 2>/dev/null &&
+  # The copy takes the name `target` only once the sources are newer than it: an interrupted hook leaves none.
+  unfinished_copy=$new_worktree/target.unfinished-copy
+  trap 'rm -rf "$unfinished_copy"; exit 1' HUP INT TERM
+  copy_on_write_following_symlinks_and_keeping_modification_times "$primary_checkout/target" "$unfinished_copy" &&
     make_tracked_files_newer_than_every_copied_artifact "$new_worktree" &&
-    return 0
-  rm -rf "$new_worktree/target"
+    mv "$unfinished_copy" "$new_worktree/target"
+  seeded=$?
+  record_the_new_times_in_the_index "$new_worktree"
+  [ "$seeded" != 0 ] || return 0
+  rm -rf "$unfinished_copy"
   echo "post-checkout: could not seed target/ from $primary_checkout/target, so this worktree starts without one" >&2
 }
 
