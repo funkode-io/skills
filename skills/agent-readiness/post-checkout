@@ -34,10 +34,10 @@ a_worktree_is_being_created() {
     ! head_arrived_by_a_branch_switch
 }
 
-copy_on_write_following_symlinks_and_keeping_modification_times() {
+copy_on_write_following_a_symlinked_source_and_keeping_modification_times() {
   case $(uname -s) in
-    Darwin) cp -cRLp "$1" "$2" ;;
-    *) cp -RLp --reflink=auto "$1" "$2" ;;
+    Darwin) cp -cRHp "$1" "$2" ;;
+    *) cp -RHp --reflink=auto "$1" "$2" ;;
   esac
 }
 
@@ -61,7 +61,7 @@ seed_target_of_new_worktree_from_primary_checkout() {
   # The copy takes the name `target` only once the sources are newer than it: an interrupted hook leaves none.
   unfinished_copy=$new_worktree/target.unfinished-copy
   trap 'rm -rf "$unfinished_copy"; exit 1' HUP INT TERM
-  copy_on_write_following_symlinks_and_keeping_modification_times "$primary_checkout/target" "$unfinished_copy" &&
+  copy_on_write_following_a_symlinked_source_and_keeping_modification_times "$primary_checkout/target" "$unfinished_copy" &&
     make_tracked_files_newer_than_every_copied_artifact "$new_worktree" &&
     mv "$unfinished_copy" "$new_worktree/target"
   seeded=$?
